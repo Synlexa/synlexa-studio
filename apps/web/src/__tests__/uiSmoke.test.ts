@@ -18,6 +18,8 @@ import { MoleculeSketcher2D } from '../components/MoleculeSketcher2D';
 import { OnboardingLaunchpad } from '../components/OnboardingLaunchpad';
 import { SimpleStepperBar } from '../components/SimpleStepperBar';
 import { GeminiAgentPanel } from '../components/GeminiAgentPanel';
+import { EditorArea, type TabMeta } from '../components/workspace/EditorArea';
+import { ALL_TABS, DEFAULT_LAYOUT, type ToolTabId } from '../lib/workspaceLayout';
 import type { Studio3DBridge } from '../lib/studioBridge';
 
 describe('UI Component Server Render Smoke Tests (RUO)', () => {
@@ -459,5 +461,19 @@ describe('UI Component Server Render Smoke Tests (RUO)', () => {
       }),
     );
     expect(resultsHtml).toContain('No comparison yet');
+
+    const meta = Object.fromEntries(
+      ALL_TABS.map((t) => [t, { title: t, icon: null }]),
+    ) as Record<ToolTabId, TabMeta>;
+    const editorHtml = renderToStaticMarkup(
+      createElement(EditorArea, {
+        layout: DEFAULT_LAYOUT,
+        dispatch: () => {},
+        meta,
+        renderTab: (id) => createElement('div', null, id),
+      }),
+    );
+    expect(editorHtml).toContain('aria-label="Add screen"');
+    expect(editorHtml).toContain('Screen');
   });
 });

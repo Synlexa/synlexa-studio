@@ -29,6 +29,8 @@ export interface MolStarExtraOverlay {
   label: string;
   content: string;
   format: 'pdb' | 'mmcif' | 'sdf' | 'pdbqt' | 'mol';
+  visible?: boolean;
+  color?: number;
 }
 
 interface MolStarViewportProps {
@@ -45,7 +47,10 @@ interface MolStarViewportProps {
   highlightSourceLabel?: string | null;
   highlightCount?: number;
   onClearHighlights?: () => void;
+  showReference?: boolean;
+  showMobile?: boolean;
   extraOverlay?: MolStarExtraOverlay | null;
+  extraLayers?: MolStarExtraOverlay[];
   onPickResidue: (seqId: number) => void;
   onSendPocketToDocking?: (box: DockingBoxSpec) => void;
 }
@@ -72,7 +77,10 @@ export const MolStarViewport = forwardRef<MolecularViewportHandle, MolStarViewpo
       highlightSourceLabel,
       highlightCount = 0,
       onClearHighlights,
+      showReference = true,
+      showMobile = true,
       extraOverlay,
+      extraLayers,
       onPickResidue,
       onSendPocketToDocking,
     },
@@ -300,7 +308,7 @@ export const MolStarViewport = forwardRef<MolecularViewportHandle, MolStarViewpo
             loaded++;
           };
 
-          if (refContent && layout !== 'mobile') {
+          if (showReference && refContent && layout !== 'mobile') {
             await loadOne(
               refContent,
               refLabel || 'Reference',
@@ -310,7 +318,7 @@ export const MolStarViewport = forwardRef<MolecularViewportHandle, MolStarViewpo
             );
           }
 
-          if (mobContent && layout !== 'reference') {
+          if (showMobile && mobContent && layout !== 'reference') {
             await loadOne(
               mobContent,
               mobLabel || 'Mobile',
@@ -320,8 +328,27 @@ export const MolStarViewport = forwardRef<MolecularViewportHandle, MolStarViewpo
             );
           }
 
-          if (extraOverlay && extraOverlay.content.trim()) {
-            await loadOne(extraOverlay.content, extraOverlay.label, extraOverlay.format);
+          if (extraOverlay && extraOverlay.visible !== false && extraOverlay.content.trim()) {
+            await loadOne(
+              extraOverlay.content,
+              extraOverlay.label,
+              extraOverlay.format,
+              undefined,
+              extraOverlay.color,
+            );
+          }
+
+          if (extraLayers && extraLayers.length > 0) {
+            for (const layer of extraLayers) {
+              if (layer.visible === false || !layer.content.trim()) continue;
+              await loadOne(
+                layer.content,
+                layer.label,
+                layer.format,
+                undefined,
+                layer.color,
+              );
+            }
           }
 
           if (!stale) {
@@ -339,7 +366,7 @@ export const MolStarViewport = forwardRef<MolecularViewportHandle, MolStarViewpo
       return () => {
         stale = true;
       };
-    }, [ready, refLabel, refContent, mobLabel, mobContent, comparison, layout, style, colorMode, extraOverlay]);
+    }, [ready, refLabel, refContent, mobLabel, mobContent, comparison, layout, style, colorMode, showReference, showMobile, extraOverlay, extraLayers]);
 
     // Focus camera on selected residue if present in comparison residues.
     useEffect(() => {

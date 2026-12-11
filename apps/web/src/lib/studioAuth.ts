@@ -42,6 +42,11 @@ export const STUDIO_CLIENT_ID = 'synlexa-studio';
 export const STUDIO_TOKEN_ENDPOINT = `${CLOUD_ORIGIN}/api/studio/token`;
 /** Optional Synlexa Cloud assistant proxy; bearer-authenticated. Offline local/BYOK mode requires no cloud endpoint. */
 export const STUDIO_ASSISTANT_ENDPOINT = `${CLOUD_ORIGIN}/api/studio/assistant`;
+/** Same-origin endpoints served by the studio.synlexa.com backend gateway Worker (HTTP-only cookies). */
+export const CLOUD_GATEWAY_SESSION_PATH = '/__cloud/session';
+export const CLOUD_GATEWAY_ENTITLEMENTS_PATH = '/__cloud/entitlements';
+export const CLOUD_GATEWAY_ASSISTANT_PATH = '/__cloud/assistant';
+export const CLOUD_GATEWAY_LOGOUT_PATH = '/auth/logout';
 
 export const STUDIO_AUTH_PENDING_KEY = 'synlexa.studio.auth.pending';
 export const STUDIO_AUTH_SESSION_KEY = 'synlexa.studio.auth.session';
@@ -683,7 +688,72 @@ export function loadStudioSession(store: StorageLike = defaultSessionStore()): S
   return null;
 }
 
+let cloudGatewayActive = false;
+
+export function isCloudGatewaySessionActive(): boolean {
+  return cloudGatewayActive;
+}
+
+export function setCloudGatewaySessionActive(active: boolean): void {
+  cloudGatewayActive = active;
+}
+
+/**
+ * Probes the same-origin backend auth gateway (`/ __cloud/session`) when
+ * running on studio.synlexa.com. No-op on local dev, Tauri, or native macOS shells.
+ */
+export async function detectCloudGatewaySession(
+  opts: { fetchImpl?: typeof fetch; store?: StorageLike; now?: () => Date } = {},
+): Promise<StudioSession | null> {
+  const f = opts.fetchImpl ?? (globalThis as { fetch?: typeof fetch }).fetch;
+  if (typeof f !== 'function') return null;
+  try {
+    const res = await f(CLOUD_GATEWAY_SESSION_PATH, {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    const contentType = res.headers.get('Content-Type') || '';
+    if (!contentType.includes('application/json')) return null;
+    if (res.status === 401) {
+      cloudGatewayActive = false;
+      clearStudioSession(opts.store);
+      return null;
+    }
+    if (!res.ok) return null;
+    const body = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      gateway?: boolean;
+      user?: { email?: string | null; displayName?: string | null; fullName?: string | null };
+    } | null;
+    if (!body?.ok || !body.gateway || !body.user) return null;
+    cloudGatewayActive = true;
+    const session: StudioSession = {
+      mode: 'signin',
+      email: typeof body.user.email === 'string' ? body.user.email : null,
+      displayName:
+        typeof body.user.displayName === 'string'
+          ? body.user.displayName
+          : typeof body.user.fullName === 'string'
+            ? body.user.fullName
+            : typeof body.user.email === 'string'
+              ? body.user.email
+              : null,
+      serverVerified: true,
+      verification: 'server-token-exchange',
+      establishedAtUtc: (opts.now ?? (() => new Date()))().toISOString(),
+      callbackSource: 'web',
+    };
+    saveStudioSession(session, opts.store);
+    return session;
+  } catch {
+    return null;
+  }
+}
+
 export function clearStudioSession(store: StorageLike = defaultSessionStore()): void {
+  cloudGatewayActive = false;
   try {
     store.removeItem(STUDIO_AUTH_SESSION_KEY);
     clearStudioTokens(store);

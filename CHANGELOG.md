@@ -4,6 +4,13 @@ All notable changes to Synlexa Studio are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.7] - 2026-12-11
+
+### Added & Changed
+- **Backend-Enforced Auth Gate on `studio.synlexa.com` (`worker/index.ts`, `wrangler.example.jsonc`)**: Configured `run_worker_first: true` so the Cloudflare Worker verifies HTTP-only session cookies against Synlexa Core `/v1/me` on every route before serving HTML, JS bundles, Wasm kernels, fixtures, or `/__cloud/*` proxies. Unauthenticated requests receive HTTP `401` (server-rendered passwordless magic-link sign-in gate HTML for browser navigation; `401` JSON for asset/API paths), while `/health` and `/releases/*` stay public.
+- **Same-Origin Cloud Gateway Integration (`studioAuth.ts`, `studioEntitlements.ts`, `aiProviders.ts`, `studioTokens.ts`)**: Studio Web automatically detects active gateway sessions via `/__cloud/session` and routes Synlexa Cloud entitlements, assistant calls, and sign-out through HTTP-only session proxies without exposing tokens in browser storage.
+- **Easy 3D Studio UI/UX (`App.tsx`, `MolStarViewport.tsx`, `EditorArea.tsx`)**: Added a compact 3D Model/Library switcher dropdown (switch out of Carbonic Anhydrase in one click), quick PDB/UniProt ID fetch input, multi-layer visibility & removal manager drawer, three-zone drag-and-drop viewport overlay (Reference, Comparison, or +3D Layer), and a `+ Screen` tab-strip menu (open or side-split any tool).
+
 ## [0.4.6] - 2026-12-11
 
 ### Added

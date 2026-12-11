@@ -15,16 +15,23 @@ import {
   Bot,
   Box,
   Cpu,
+  Database,
   Dna,
+  Eye,
+  EyeOff,
   GitBranch,
   GitCompareArrows,
   Home,
   Layers,
   Library,
   Maximize2,
+  Plus,
   Puzzle,
   Scissors,
+  Search,
   Server,
+  Trash2,
+  Upload,
 } from 'lucide-react';
 import type {
   AnalyzeGeneCrisprResult,
@@ -136,13 +143,14 @@ import {
 import { createProjectBundle, parseAndValidateProjectBundle } from './lib/projectBundle';
 import { buildRuoJsonManifest, generateRuoHtmlReport } from './lib/reportGenerator';
 import { clearRunHistory, loadRunHistory, saveRunHistoryEntry, type RunHistoryEntry } from './lib/runHistory';
-import { findStarter, type StarterPreset } from './lib/starterPresets';
+import { findStarter, STARTER_PRESETS, type StarterPreset } from './lib/starterPresets';
 import {
   beginStudioAuth,
   buildNativeCallbackUri,
   clearPendingStudioAuth,
   completeStudioAuth,
   consumeWebCallbackFromLocation,
+  detectCloudGatewaySession,
   isDesktopShell,
   isNativeDesktopShell,
   loadStudioSession,
@@ -269,6 +277,7 @@ export function App() {
   if (!clientRef.current) clientRef.current = new BioEngineClient();
   const viewportRef = useRef<MolecularViewportHandle | null>(null);
   const openFileRef = useRef<HTMLInputElement | null>(null);
+  const addLayerFileRef = useRef<HTMLInputElement | null>(null);
 
   const [wasmReady, setWasmReady] = useState(false);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
@@ -294,6 +303,13 @@ export function App() {
   // Viewport controls
   const [viewportEngine, setViewportEngine] = useState<'webgl2' | 'molstar'>('webgl2');
   const [extraViewerOverlay, setExtraViewerOverlay] = useState<MolStarExtraOverlay | null>(null);
+  const [extraLayers, setExtraLayers] = useState<MolStarExtraOverlay[]>([]);
+  const [showRefLayer, setShowRefLayer] = useState(true);
+  const [showMobLayer, setShowMobLayer] = useState(true);
+  const [layersDrawerOpen, setLayersDrawerOpen] = useState(false);
+  const [quickFetchId, setQuickFetchId] = useState('');
+  const [quickFetchBusy, setQuickFetchBusy] = useState(false);
+  const [viewportDropActive, setViewportDropActive] = useState(false);
   const [stagedComputeTarget, setStagedComputeTarget] = useState<{ tool: 'vina' | 'pyscf'; nonce: number } | null>(null);
   const [computeSnapshot, setComputeSnapshot] = useState(() => getComputeSnapshot());
   const [viewportLayout, setViewportLayout] = useState<ViewportLayout>(settings.viewer.defaultLayout);
@@ -784,6 +800,11 @@ export function App() {
     };
     const cbUri = consumeWebCallbackFromLocation(window.location.href);
     if (cbUri) finish(cbUri, true);
+    void detectCloudGatewaySession().then((sess) => {
+      if (!sess) return;
+      setAuthSession(sess);
+      setAiConfig(loadAiConfig());
+    });
     const offDeepLink = subscribeDesktopDeepLink((uri) => finish(uri, false));
     nativeRelayFinishRef.current = (uri) => finish(uri, false);
     // Another Studio tab (e.g. the sign-in tab) signed in or out.
@@ -1300,6 +1321,83 @@ export function App() {
       toast(`${item.name} loaded as ${role === 'reference' ? 'reference' : 'comparison'}`, 'success');
     },
     [refContent, mobContent, loadStructure, openTab, toast],
+  );
+
+  const addFilesAsLayers = useCallback(
+    async (files: FileList | File[]) => {
+      const palette = [0xf59e0b, 0xa855f7, 0xec4899, 0x14b8a6, 0xf97316];
+      const nextLayers: MolStarExtraOverlay[] = [];
+      for (const file of Array.from(files)) {
+        const lower = file.name.toLowerCase();
+        let format: MolStarExtraOverlay['format'] | null = null;
+        if (lower.endsWith('.pdb') || lower.endsWith('.ent')) format = 'pdb';
+        else if (lower.endsWith('.cif') || lower.endsWith('.mmcif')) format = 'mmcif';
+        else if (lower.endsWith('.sdf')) format = 'sdf';
+        else if (lower.endsWith('.mol')) format = 'mol';
+        else if (lower.endsWith('.pdbqt')) format = 'pdbqt';
+        if (!format) {
+          toast(`${file.name}: unsupported 3D layer format`, 'warn');
+          continue;
+        }
+        const content = await file.text();
+        if (!content.trim()) continue;
+        nextLayers.push({
+          id: `layer-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          label: file.name,
+          content,
+          format,
+          visible: true,
+          color: palette[(extraLayers.length + nextLayers.length) % palette.length],
+        });
+      }
+      if (nextLayers.length === 0) return;
+      setExtraLayers((prev) => [...prev, ...nextLayers]);
+      setViewportEngine('molstar');
+      setLayersDrawerOpen(true);
+      toast(
+        nextLayers.length === 1
+          ? `Added 3D layer ${nextLayers[0].label}`
+          : `Added ${nextLayers.length} 3D layers`,
+        'success',
+      );
+    },
+    [extraLayers.length, toast],
+  );
+
+  const handleQuickFetchModel = useCallback(
+    async (rawId: string) => {
+      const q = rawId.trim();
+      if (!q) return;
+      setQuickFetchBusy(true);
+      try {
+        const isPdb = /^[0-9][A-Za-z0-9]{3}$/.test(q);
+        const searchOrder: DbSource[] = isPdb
+          ? ['rcsb', 'alphafold']
+          : ['alphafold', 'rcsb', 'uniprot'];
+        let rec = null;
+        for (const src of searchOrder) {
+          const result = await searchDatabase(src, q);
+          if (result.records.length > 0) {
+            rec = result.records[0];
+            break;
+          }
+        }
+        if (!rec) {
+          toast(`No 3D structure found for "${q}". Opening Database Explorer.`, 'warn');
+          setDbExplorerOpen(true);
+          return;
+        }
+        const imported = await importStructureRecord(rec);
+        await handleImportStructureFromDb(imported, 'reference');
+        setQuickFetchId('');
+        toast(`Loaded ${imported.label} as reference structure`, 'success');
+      } catch (err) {
+        toast(err instanceof Error ? err.message : `Could not fetch "${q}"`, 'error');
+      } finally {
+        setQuickFetchBusy(false);
+      }
+    },
+    [handleImportStructureFromDb, toast],
   );
 
   const saveSlotToLibrary = useCallback(
@@ -2354,49 +2452,177 @@ export function App() {
             onOpenLibraryItem={(it) => void openLibraryItem(it, 'auto')}
           />
         );
-      case 'viewer':
+      case 'viewer': {
+        const structureLibraryItems = libraryItems.filter((item) => item.kind === 'structure');
+        const activeLayerCount =
+          (refContent ? 1 : 0) +
+          (mobContent ? 1 : 0) +
+          (extraViewerOverlay ? 1 : 0) +
+          extraLayers.length;
+        const effectiveWebglLayout: ViewportLayout =
+          !showRefLayer && showMobLayer
+            ? 'mobile'
+            : showRefLayer && !showMobLayer
+              ? 'reference'
+              : viewportLayout;
         return (
           <div className="flex h-full flex-col">
-            <div className="flex h-8 shrink-0 items-center justify-between border-b border-white/[0.06] bg-[#0a0d13] px-2.5 text-[0.75rem]">
-              <div className="flex items-center gap-1">
-                <span className="mr-1 text-slate-500">3D Engine:</span>
-                <button
-                  type="button"
-                  onClick={() => setViewportEngine('webgl2')}
-                  className={`rounded-md px-2 py-0.5 font-medium transition ${
-                    viewportEngine === 'webgl2'
-                      ? 'bg-sky-500/20 text-sky-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Fast WebGL2
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewportEngine('molstar')}
-                  className={`rounded-md px-2 py-0.5 font-medium transition ${
-                    viewportEngine === 'molstar'
-                      ? 'bg-sky-500/20 text-sky-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Mol* Pro
-                </button>
-              </div>
-              {extraViewerOverlay && (
-                <div className="flex items-center gap-2 font-mono text-[0.6875rem] text-emerald-300">
-                  <span>Overlay: {extraViewerOverlay.label}</span>
+            <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#0a0d13] px-2.5 py-1 text-[0.75rem]">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1">
+                  <span className="text-slate-500">Engine:</span>
                   <button
                     type="button"
-                    onClick={() => setExtraViewerOverlay(null)}
-                    className="text-slate-400 hover:text-slate-200"
+                    onClick={() => setViewportEngine('webgl2')}
+                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                      viewportEngine === 'webgl2'
+                        ? 'bg-sky-500/20 text-sky-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
                   >
-                    Clear
+                    Fast WebGL2
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewportEngine('molstar')}
+                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                      viewportEngine === 'molstar'
+                        ? 'bg-sky-500/20 text-sky-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Mol* Pro
                   </button>
                 </div>
-              )}
+
+                <label className="flex items-center gap-1.5 text-slate-400">
+                  <span className="text-slate-500">Model:</span>
+                  <select
+                    aria-label="Switch 3D structure model"
+                    value={activeStarterId ? `starter:${activeStarterId}` : ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) return;
+                      if (val.startsWith('starter:')) {
+                        const preset = findStarter(val.slice('starter:'.length));
+                        if (preset) void handleLaunchStarter(preset);
+                      } else if (val.startsWith('lib:')) {
+                        const item = structureLibraryItems.find((x) => x.id === val.slice('lib:'.length));
+                        if (item) void openLibraryItem(item, 'reference');
+                      }
+                    }}
+                    className="max-w-[13rem] rounded-md border border-white/10 bg-[#121722] px-2 py-0.5 text-xs text-slate-100 focus:border-sky-500/50 focus:outline-none"
+                  >
+                    <option value="">
+                      {refLabel ? `Active: ${refLabel}` : 'Switch 3D model…'}
+                    </option>
+                    <optgroup label="Built-in Structures">
+                      {STARTER_PRESETS.filter((p) => p.kind === 'protein-pair').map((p) => (
+                        <option key={p.id} value={`starter:${p.id}`}>
+                          {p.title} ({p.reference?.label ?? p.id})
+                        </option>
+                      ))}
+                    </optgroup>
+                    {structureLibraryItems.length > 0 && (
+                      <optgroup label="Your Library">
+                        {structureLibraryItems.map((it) => (
+                          <option key={it.id} value={`lib:${it.id}`}>
+                            {it.name} ({it.format.toUpperCase()})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </label>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleQuickFetchModel(quickFetchId);
+                  }}
+                  className="flex items-center gap-1"
+                >
+                  <div className="relative flex items-center">
+                    <Search className="pointer-events-none absolute left-2 h-3 w-3 text-slate-500" />
+                    <input
+                      type="text"
+                      value={quickFetchId}
+                      onChange={(e) => setQuickFetchId(e.target.value)}
+                      placeholder="PDB / UniProt (e.g. 6LU7)"
+                      aria-label="Fetch PDB or UniProt ID"
+                      className="w-40 rounded-md border border-white/10 bg-[#121722] py-0.5 pl-6 pr-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/50 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={quickFetchBusy || !quickFetchId.trim()}
+                    className="rounded-md bg-sky-500/20 px-2 py-0.5 text-xs font-medium text-sky-200 hover:bg-sky-500/30 disabled:opacity-40"
+                  >
+                    {quickFetchBusy ? 'Loading…' : 'Load'}
+                  </button>
+                </form>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => openFileRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-xs text-slate-200 hover:bg-white/[0.08]"
+                >
+                  <Upload className="h-3 w-3" />
+                  <span>Open</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => addLayerFileRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-xs text-slate-200 hover:bg-white/[0.08]"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>Add Layer</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDbExplorerOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-xs text-slate-200 hover:bg-white/[0.08]"
+                >
+                  <Database className="h-3 w-3" />
+                  <span>Databases</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLayersDrawerOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition ${
+                    layersDrawerOpen || extraLayers.length > 0
+                      ? 'bg-emerald-500/20 text-emerald-200'
+                      : 'border border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <Layers className="h-3 w-3" />
+                  <span>Layers ({activeLayerCount})</span>
+                </button>
+              </div>
             </div>
-            <div className="relative min-h-0 flex-1">
+            <div
+              className="relative min-h-0 flex-1"
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes('Files')) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'copy';
+                  if (!viewportDropActive) setViewportDropActive(true);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setViewportDropActive(false);
+                }
+              }}
+              onDrop={(e) => {
+                if (!e.dataTransfer.files?.length) return;
+                e.preventDefault();
+                setViewportDropActive(false);
+                void handleUploadFiles(e.dataTransfer.files, 'auto');
+              }}
+            >
               {viewportEngine === 'molstar' ? (
                 <Suspense
                   fallback={
@@ -2420,7 +2646,10 @@ export function App() {
                     highlightSourceLabel={highlightSourceLabel}
                     highlightCount={highlightedSeqIds.size}
                     onClearHighlights={() => setCustom3dHighlight(null)}
+                    showReference={showRefLayer}
+                    showMobile={showMobLayer}
                     extraOverlay={extraViewerOverlay}
+                    extraLayers={extraLayers}
                     onPickResidue={focusResidueGlobally}
                     onSendPocketToDocking={() => {
                       setStagedComputeTarget({ tool: 'vina', nonce: Date.now() });
@@ -2436,7 +2665,7 @@ export function App() {
                   mobInspect={mobInspect}
                   refChainId={refChain}
                   mobChainId={mobChain}
-                  layout={viewportLayout}
+                  layout={effectiveWebglLayout}
                   onChangeLayout={setViewportLayout}
                   style={renderStyle}
                   onChangeStyle={setRenderStyle}
@@ -2453,12 +2682,185 @@ export function App() {
                   simpleMode={false}
                 />
               )}
+              {layersDrawerOpen && (
+                <div
+                  aria-label="3D Structure Layers"
+                  className="absolute right-3 top-3 z-20 w-72 rounded-xl border border-white/15 bg-[#101622]/95 p-3 shadow-2xl backdrop-blur"
+                >
+                  <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                      <Layers className="h-3.5 w-3.5 text-sky-400" />
+                      3D Structure Layers
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLayersDrawerOpen(false)}
+                      className="text-[11px] text-slate-400 hover:text-slate-100"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="mt-2.5 space-y-1.5 text-xs">
+                    {refContent && (
+                      <div className="flex items-center justify-between rounded-lg bg-white/[0.04] px-2.5 py-1.5">
+                        <span className="truncate text-sky-300">Ref · {refLabel || 'Reference'}</span>
+                        <button
+                          type="button"
+                          title={showRefLayer ? 'Hide layer' : 'Show layer'}
+                          onClick={() => setShowRefLayer((v) => !v)}
+                          className="ml-2 text-slate-300 hover:text-white"
+                        >
+                          {showRefLayer ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5 text-slate-500" />}
+                        </button>
+                      </div>
+                    )}
+                    {mobContent && (
+                      <div className="flex items-center justify-between rounded-lg bg-white/[0.04] px-2.5 py-1.5">
+                        <span className="truncate text-emerald-300">Mob · {mobLabel || 'Comparison'}</span>
+                        <button
+                          type="button"
+                          title={showMobLayer ? 'Hide layer' : 'Show layer'}
+                          onClick={() => setShowMobLayer((v) => !v)}
+                          className="ml-2 text-slate-300 hover:text-white"
+                        >
+                          {showMobLayer ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5 text-slate-500" />}
+                        </button>
+                      </div>
+                    )}
+                    {extraViewerOverlay && (
+                      <div className="flex items-center justify-between rounded-lg bg-white/[0.04] px-2.5 py-1.5">
+                        <span className="truncate text-amber-300">{extraViewerOverlay.label}</span>
+                        <button
+                          type="button"
+                          title="Remove overlay"
+                          onClick={() => setExtraViewerOverlay(null)}
+                          className="ml-2 text-slate-400 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+                    {extraLayers.map((layer) => (
+                      <div
+                        key={layer.id}
+                        className="flex items-center justify-between rounded-lg bg-white/[0.04] px-2.5 py-1.5"
+                      >
+                        <span className="truncate text-slate-200">{layer.label}</span>
+                        <div className="ml-2 flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            title={layer.visible === false ? 'Show layer' : 'Hide layer'}
+                            onClick={() =>
+                              setExtraLayers((prev) =>
+                                prev.map((x) =>
+                                  x.id === layer.id ? { ...x, visible: x.visible === false } : x,
+                                ),
+                              )
+                            }
+                            className="text-slate-300 hover:text-white"
+                          >
+                            {layer.visible === false ? (
+                              <EyeOff className="h-3.5 w-3.5 text-slate-500" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            title="Remove layer"
+                            onClick={() =>
+                              setExtraLayers((prev) => prev.filter((x) => x.id !== layer.id))
+                            }
+                            className="text-slate-400 hover:text-rose-300"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => addLayerFileRef.current?.click()}
+                      className="flex-1 rounded-lg bg-sky-500/20 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/30"
+                    >
+                      + Add layer file
+                    </button>
+                    {extraLayers.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setExtraLayers([])}
+                        className="rounded-lg border border-white/10 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-white/[0.06]"
+                      >
+                        Clear added
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {viewportDropActive && (
+                <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#070b12]/85 p-6 backdrop-blur-sm">
+                  <div className="grid w-full max-w-2xl gap-4 sm:grid-cols-3">
+                    <div
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setViewportDropActive(false);
+                        if (e.dataTransfer.files?.length) {
+                          void handleUploadFiles(e.dataTransfer.files, 'reference');
+                        }
+                      }}
+                      className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-sky-400/70 bg-sky-500/10 p-6 text-center"
+                    >
+                      <Upload className="h-6 w-6 text-sky-300" />
+                      <div className="mt-2 text-sm font-semibold text-sky-100">Drop as Reference</div>
+                      <p className="mt-1 text-xs text-sky-200/70">.cif, .mmcif, .pdb</p>
+                    </div>
+                    <div
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setViewportDropActive(false);
+                        if (e.dataTransfer.files?.length) {
+                          void handleUploadFiles(e.dataTransfer.files, 'mobile');
+                        }
+                      }}
+                      className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-emerald-400/70 bg-emerald-500/10 p-6 text-center"
+                    >
+                      <Upload className="h-6 w-6 text-emerald-300" />
+                      <div className="mt-2 text-sm font-semibold text-emerald-100">Drop as Comparison</div>
+                      <p className="mt-1 text-xs text-emerald-200/70">Superpose onto reference</p>
+                    </div>
+                    <div
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setViewportDropActive(false);
+                        if (e.dataTransfer.files?.length) {
+                          void addFilesAsLayers(e.dataTransfer.files);
+                        }
+                      }}
+                      className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-amber-400/70 bg-amber-500/10 p-6 text-center"
+                    >
+                      <Layers className="h-6 w-6 text-amber-300" />
+                      <div className="mt-2 text-sm font-semibold text-amber-100">Add as 3D Layer</div>
+                      <p className="mt-1 text-xs text-amber-200/70">.pdb, .cif, .sdf, .mol</p>
+                    </div>
+                  </div>
+                </div>
+              )}
               {!refContent && !mobContent && !busyLabel && (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
                   <div className="pointer-events-auto max-w-sm rounded-2xl border border-white/10 bg-[#121722]/95 p-6 text-center shadow-2xl backdrop-blur">
                     <Box className="mx-auto h-8 w-8 text-slate-500" />
                     <div className="mt-3 text-base font-medium text-slate-100">No structure loaded</div>
-                    <p className="mt-1 text-sm text-slate-400">Open a file, pick one from your library, or search a public database.</p>
+                    <p className="mt-1 text-sm text-slate-400">
+                      Drag & drop a .pdb/.cif/.sdf file here, pick a model above, or search a database.
+                    </p>
                     <div className="mt-4 flex flex-wrap justify-center gap-2">
                       <button
                         type="button"
@@ -2484,6 +2886,7 @@ export function App() {
             </div>
           </div>
         );
+      }
       case 'results':
         return (
           <ResultsView
@@ -2687,6 +3090,17 @@ export function App() {
         className="hidden"
         onChange={(e) => {
           if (e.target.files?.length) void handleUploadFiles(e.target.files, 'auto');
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={addLayerFileRef}
+        type="file"
+        multiple
+        accept=".cif,.mmcif,.pdb,.ent,.sdf,.mol,.pdbqt"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) void addFilesAsLayers(e.target.files);
           e.target.value = '';
         }}
       />

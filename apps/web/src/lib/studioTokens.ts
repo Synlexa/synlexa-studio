@@ -10,10 +10,12 @@
  * Tokens are never logged. This module is pure and injectable for tests.
  */
 import {
+  CLOUD_GATEWAY_LOGOUT_PATH,
   STUDIO_CLIENT_ID,
   STUDIO_TOKEN_ENDPOINT,
   clearStudioSession,
   clearStudioTokens,
+  isCloudGatewaySessionActive,
   loadStudioAccessExpiry,
   loadStudioAccessToken,
   loadStudioRefreshToken,
@@ -169,8 +171,26 @@ export function withStudioTokenRetry(fetchImpl: typeof fetch, opts: Omit<StudioT
 
 /** Signs out: revokes the sign-in on synlexa.com (best effort), then clears local state. */
 export async function signOutStudio(opts: StudioTokenOptions = {}): Promise<void> {
-  const token = loadStudioRefreshToken(opts.store) ?? loadStudioAccessToken(opts.store);
   const f = resolveFetch(opts.fetchImpl);
+  const wasGateway = isCloudGatewaySessionActive();
+  if (wasGateway && f) {
+    try {
+      await f(CLOUD_GATEWAY_LOGOUT_PATH, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+    } catch {
+      /* offline */
+    }
+    clearStudioSession(opts.store);
+    const loc = (globalThis as { location?: { assign?: (u: string) => void } }).location;
+    if (loc && typeof loc.assign === 'function') {
+      loc.assign('/');
+    }
+    return;
+  }
+  const token = loadStudioRefreshToken(opts.store) ?? loadStudioAccessToken(opts.store);
   if (token && f) {
     try {
       await postForm(f, STUDIO_REVOKE_ENDPOINT, { token });

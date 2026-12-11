@@ -3,7 +3,12 @@
  * Synlexa Cloud usage from synlexa.com (Research-Use-Only). Plan rules live on
  * the server; Studio only displays them. BYOK and local tools are unaffected.
  */
-import { STUDIO_ASSISTANT_ENDPOINT, type StorageLike } from './studioAuth';
+import {
+  CLOUD_GATEWAY_ENTITLEMENTS_PATH,
+  isCloudGatewaySessionActive,
+  STUDIO_ASSISTANT_ENDPOINT,
+  type StorageLike,
+} from './studioAuth';
 import { getFreshStudioAccessToken, withStudioTokenRetry } from './studioTokens';
 
 export const STUDIO_ENTITLEMENTS_ENDPOINT = STUDIO_ASSISTANT_ENDPOINT.replace(/\/assistant$/u, '/entitlements');
@@ -85,18 +90,24 @@ export function parseStudioEntitlements(raw: unknown): StudioEntitlements | null
   };
 }
 
-/** Fetches entitlements with a fresh access token. Null when signed out, offline or rejected. */
+/** Fetches entitlements with a fresh access token or cloud gateway cookie. Null when signed out, offline or rejected. */
 export async function fetchStudioEntitlements(
   opts: { fetchImpl?: typeof fetch; store?: StorageLike } = {},
 ): Promise<StudioEntitlements | null> {
   const f = opts.fetchImpl ?? (globalThis as { fetch?: typeof fetch }).fetch;
   if (typeof f !== 'function') return null;
   const token = await getFreshStudioAccessToken({ fetchImpl: f, store: opts.store });
-  if (!token) return null;
+  const gatewayActive = !token && isCloudGatewaySessionActive();
+  if (!token && !gatewayActive) return null;
   try {
-    const res = await withStudioTokenRetry(f, { store: opts.store })(STUDIO_ENTITLEMENTS_ENDPOINT, {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-    });
+    const res = gatewayActive
+      ? await f(CLOUD_GATEWAY_ENTITLEMENTS_PATH, {
+          credentials: 'same-origin',
+          headers: { Accept: 'application/json' },
+        })
+      : await withStudioTokenRetry(f, { store: opts.store })(STUDIO_ENTITLEMENTS_ENDPOINT, {
+          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+        });
     if (!res.ok) return null;
     const body = (await res.json().catch(() => null)) as { entitlements?: unknown } | null;
     return parseStudioEntitlements(body?.entitlements);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
-import { Columns2, Maximize2, X } from 'lucide-react';
+import { Columns2, Maximize2, Plus, X } from 'lucide-react';
 import {
+  ALL_TABS,
   PINNED_TABS,
   type LayoutAction,
   type ToolTabId,
@@ -30,17 +31,26 @@ export function EditorArea({ layout, dispatch, meta, renderTab, keepAlive }: Edi
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState<ToolTabId | null>(null);
   const [menu, setMenu] = useState<{ tab: ToolTabId; x: number; y: number } | null>(null);
+  const [addMenuGroup, setAddMenuGroup] = useState<number | null>(null);
 
   useEffect(() => {
-    if (!menu) return;
-    const close = () => setMenu(null);
+    if (!menu && addMenuGroup === null) return;
+    const close = () => {
+      setMenu(null);
+      setAddMenuGroup(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
     window.addEventListener('mousedown', close);
     window.addEventListener('blur', close);
+    window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('mousedown', close);
       window.removeEventListener('blur', close);
+      window.removeEventListener('keydown', onKey);
     };
-  }, [menu]);
+  }, [menu, addMenuGroup]);
 
   const startResize = (e: React.PointerEvent) => {
     e.preventDefault();
@@ -169,7 +179,74 @@ export function EditorArea({ layout, dispatch, meta, renderTab, keepAlive }: Edi
                 );
               })}
             </div>
-            <div className="flex shrink-0 items-center gap-0.5 px-1.5">
+            <div className="relative flex shrink-0 items-center gap-0.5 px-1.5">
+              <button
+                type="button"
+                title="Add screen or tool tab"
+                aria-label="Add screen"
+                aria-expanded={addMenuGroup === gi}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => setAddMenuGroup((cur) => (cur === gi ? null : gi))}
+                className={cx(
+                  'flex h-7 items-center gap-1 rounded-md px-1.5 text-[0.75rem] font-medium transition',
+                  addMenuGroup === gi
+                    ? 'bg-sky-500/20 text-sky-200'
+                    : 'text-slate-400 hover:bg-white/[0.07] hover:text-slate-100',
+                )}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Screen</span>
+              </button>
+              {addMenuGroup === gi && (
+                <div
+                  role="menu"
+                  aria-label="Add screen menu"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  className="absolute right-1.5 top-full z-50 mt-1 w-64 rounded-xl border border-white/10 bg-[#141923] p-1.5 shadow-2xl"
+                >
+                  <div className="px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-slate-500">
+                    Open Screen or Tool
+                  </div>
+                  <div className="max-h-72 space-y-0.5 overflow-y-auto">
+                    {ALL_TABS.map((t) => {
+                      const itemMeta = meta[t];
+                      const alreadyOpen = group.tabs.includes(t);
+                      return (
+                        <div key={t} className="flex items-center gap-1 rounded-lg hover:bg-white/[0.06]">
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              dispatch({ type: 'focus_group', group: gi });
+                              dispatch({ type: 'open', tab: t });
+                              setAddMenuGroup(null);
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-xs text-slate-200"
+                          >
+                            <span className="shrink-0 text-slate-400">{itemMeta.icon}</span>
+                            <span className="truncate">{itemMeta.title}</span>
+                            {alreadyOpen && (
+                              <span className="ml-auto text-[0.625rem] text-sky-400">open</span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            title={`Open ${itemMeta.title} in split pane`}
+                            aria-label={`Open ${itemMeta.title} to side`}
+                            onClick={() => {
+                              dispatch({ type: 'open', tab: t, toSide: true });
+                              setAddMenuGroup(null);
+                            }}
+                            className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-sky-500/20 hover:text-sky-200"
+                          >
+                            <Columns2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               {group.active && (
                 <button
                   type="button"
