@@ -4,6 +4,12 @@ All notable changes to Synlexa Studio are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.8] - 2026-12-11
+
+### Fixed & Added
+- **Shared `.synlexa.com` Session & Direct Magic-Link Launch (`worker/index.ts`)**: The `studio.synlexa.com` backend gate now accepts the shared `.synlexa.com` `synlexa_session` HTTP-only cookie (verified server-side against Core `/v1/me`) in addition to Studio PKCE tokens, eliminating redirect loops for already-signed-in users.
+- **Inline Passwordless Magic-Link Sign-In on `studio.synlexa.com` (`worker/index.ts`)**: Unauthenticated `studio.synlexa.com` visitors can request a magic sign-in link directly from the `401` sign-in card via `POST /auth/magic-link/request`, and `/auth/magic-link` + `/auth/magic-link/confirm` set a `.synlexa.com` session cookie directly before opening Studio.
+
 ## [0.4.7] - 2026-12-11
 
 ### Added & Changed

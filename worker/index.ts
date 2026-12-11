@@ -11,8 +11,9 @@
  *
  * Runs before static assets (`run_worker_first: true`) so unauthenticated users
  * never receive Studio application bundles, Wasm kernels, fixtures, or tools.
- * Tokens live exclusively in HTTP-only cookies and are verified against Synlexa
- * Core (`GET /v1/me`) on the server before serving any protected route.
+ * Accepts either Studio PKCE HTTP-only cookies (`synlexa_studio_at` /
+ * `synlexa_studio_rt`) or the shared `.synlexa.com` `synlexa_session` HTTP-only
+ * cookie, always verified against Synlexa Core (`GET /v1/me`) on the backend.
  */
 
 export interface AssetsBinding {
@@ -49,10 +50,12 @@ const DEFAULT_CORE_API_URL = 'https://api.synlexa.com';
 const COOKIE_PKCE = 'synlexa_studio_pkce';
 const COOKIE_ACCESS_TOKEN = 'synlexa_studio_at';
 const COOKIE_REFRESH_TOKEN = 'synlexa_studio_rt';
+const COOKIE_SHARED_SESSION = 'synlexa_session';
 
 const PKCE_TTL_SECONDS = 30 * 60;
 const ACCESS_TTL_SECONDS = 60 * 60;
 const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
+const SHARED_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 const VERIFIER_CHARSET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
 
@@ -131,6 +134,14 @@ export function safeReturnPath(raw: string | null | undefined): string {
   return trimmed;
 }
 
+export function resolveSharedCookieDomain(url: URL): string | null {
+  const host = url.hostname.toLowerCase();
+  if (host === 'synlexa.com' || host.endsWith('.synlexa.com')) {
+    return '.synlexa.com';
+  }
+  return null;
+}
+
 function parseCookies(header: string | null): Record<string, string> {
   if (!header) return {};
   const result: Record<string, string> = {};
@@ -153,10 +164,17 @@ function isHttpsUrl(url: URL): boolean {
   return url.protocol === 'https:';
 }
 
-function serializeCookie(name: string, value: string, maxAge: number, https: boolean): string {
+function serializeCookie(
+  name: string,
+  value: string,
+  maxAge: number,
+  https: boolean,
+  domain: string | null = null,
+): string {
   const parts = [
     `${name}=${encodeURIComponent(value)}`,
     'Path=/',
+    ...(domain ? [`Domain=${domain}`] : []),
     'HttpOnly',
     'SameSite=Lax',
     `Max-Age=${maxAge}`,
@@ -165,8 +183,18 @@ function serializeCookie(name: string, value: string, maxAge: number, https: boo
   return parts.join('; ');
 }
 
-function clearCookieHeader(name: string, https: boolean): string {
-  return serializeCookie(name, '', 0, https);
+function clearCookieHeader(name: string, https: boolean, domain: string | null = null): string {
+  return serializeCookie(name, '', 0, https, domain);
+}
+
+function clearSharedSessionHeaders(url: URL): string[] {
+  const https = isHttpsUrl(url);
+  const domain = resolveSharedCookieDomain(url);
+  const out = [clearCookieHeader(COOKIE_SHARED_SESSION, https, null)];
+  if (domain) {
+    out.unshift(clearCookieHeader(COOKIE_SHARED_SESSION, https, domain));
+  }
+  return out;
 }
 
 function appendSetCookies(headers: Headers, cookies: readonly string[]): void {
@@ -304,17 +332,46 @@ function renderSignInGateHtml(
       color: #fda4af;
       font-size: 13px;
     }
+    .notice {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      background: rgba(16, 185, 129, 0.12);
+      color: #6ee7b7;
+      font-size: 13px;
+      display: none;
+    }
+    form {
+      margin-top: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    input[type="email"] {
+      width: 100%;
+      border-radius: 11px;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      background: rgba(7, 11, 18, 0.85);
+      color: #f8fafc;
+      padding: 11px 13px;
+      font-size: 14px;
+      outline: none;
+    }
+    input[type="email"]:focus { border-color: #38bdf8; }
     .actions {
       display: flex;
       flex-direction: column;
       gap: 10px;
-      margin-top: 22px;
+      margin-top: 12px;
     }
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       width: 100%;
+      border: 0;
+      cursor: pointer;
       border-radius: 11px;
       padding: 11px 16px;
       font-size: 14px;
@@ -327,6 +384,7 @@ function renderSignInGateHtml(
       color: #020617;
     }
     .btn-primary:hover { background: #7dd3fc; }
+    .btn-primary:disabled { opacity: 0.6; cursor: wait; }
     .btn-secondary {
       background: rgba(255, 255, 255, 0.04);
       border: 1px solid rgba(148, 163, 184, 0.24);
@@ -350,12 +408,17 @@ function renderSignInGateHtml(
     <span class="badge">Synlexa Studio Cloud</span>
     <h1>Sign in to launch Synlexa Studio</h1>
     <p>
-      Access to the interactive 3D workbench, docking kernels, peptide/CRISPR engines, and Synlexa
-      Cloud assistant requires an authenticated Synlexa account via passwordless email magic link.
+      Enter your email for a single-use magic sign-in link that opens Studio directly, or continue
+      with your active Synlexa account.
     </p>
     ${errorBlock}
+    <form id="ml-form">
+      <input id="ml-email" type="email" required placeholder="researcher@university.edu" autocomplete="email" />
+      <button id="ml-submit" class="btn btn-primary" type="submit">Email me a Studio sign-in link</button>
+    </form>
+    <div id="ml-status" role="status" class="notice"></div>
     <div class="actions">
-      <a class="btn btn-primary" href="${escapeHtml(loginHref)}">Sign in with Email Magic Link</a>
+      <a class="btn btn-secondary" href="${escapeHtml(loginHref)}">Already signed in? Authorize Studio</a>
       <a class="btn btn-secondary" href="${escapeHtml(signupHref)}">Create Free Workspace</a>
     </div>
     <div class="meta">
@@ -365,6 +428,90 @@ function renderSignInGateHtml(
       </div>
     </div>
   </main>
+  <script>
+    (function () {
+      var form = document.getElementById('ml-form');
+      var emailInput = document.getElementById('ml-email');
+      var submitBtn = document.getElementById('ml-submit');
+      var statusBox = document.getElementById('ml-status');
+      if (!form) return;
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var email = (emailInput && emailInput.value || '').trim();
+        if (!email) return;
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Sending link...';
+        fetch('/auth/magic-link/request', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: email })
+        }).then(function (r) {
+          if (!r.ok) throw new Error('Could not send magic link');
+          statusBox.style.display = 'block';
+          statusBox.textContent = 'Check your inbox for your single-use sign-in link — clicking it opens Studio automatically.';
+        }).catch(function () {
+          statusBox.style.display = 'block';
+          statusBox.textContent = 'Could not send a sign-in link. Check the email address and try again.';
+        }).finally(function () {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Email me a Studio sign-in link';
+        });
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderMagicLinkConfirmHtml(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Opening Synlexa Studio...</title>
+  <meta name="robots" content="noindex, nofollow" />
+  <style>
+    body { margin: 0; min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #070b12; color: #e2e8f0; font-family: system-ui, sans-serif; padding: 24px; }
+    .card { max-width: 400px; width: 100%; background: #0f1624; border: 1px solid rgba(148,163,184,0.2); border-radius: 16px; padding: 28px; text-align: center; }
+    a { color: #7dd3fc; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1 style="margin:0 0 8px;font-size:20px;">Opening Synlexa Studio</h1>
+    <p id="msg" style="margin:0;color:#94a3b8;font-size:14px;">Verifying your magic link...</p>
+  </main>
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var token = params.get('token') || '';
+      var msg = document.getElementById('msg');
+      try { window.history.replaceState(null, '', '/auth/magic-link'); } catch (_) {}
+      if (!token) {
+        msg.innerHTML = 'Missing token. <a href="/">Return to sign in</a>.';
+        return;
+      }
+      fetch('/auth/magic-link/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ token: token })
+      }).then(function (r) { return r.json(); }).then(function (data) {
+        if (data && data.ok && data.mfaRequired && data.redirectTo) {
+          window.location.replace(data.redirectTo);
+          return;
+        }
+        if (data && data.ok) {
+          window.location.replace('/');
+          return;
+        }
+        msg.innerHTML = 'This sign-in link is invalid or expired. <a href="/">Request a new link</a>.';
+      }).catch(function () {
+        msg.innerHTML = 'Network error verifying link. <a href="/">Retry</a>.';
+      });
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -477,6 +624,7 @@ export async function verifyCloudSession(
   const cookies = parseCookies(request.headers.get('Cookie'));
   const accessToken = cookies[COOKIE_ACCESS_TOKEN]?.trim() || '';
   const refreshToken = cookies[COOKIE_REFRESH_TOKEN]?.trim() || '';
+  const sharedSession = cookies[COOKIE_SHARED_SESSION]?.trim() || '';
   const cloudUrl = baseUrl(env.SYNLEXA_CLOUD_URL, DEFAULT_CLOUD_URL);
   const coreApiUrl = baseUrl(env.SYNLEXA_CORE_API_URL, DEFAULT_CORE_API_URL);
 
@@ -515,10 +663,30 @@ export async function verifyCloudSession(
     }
   }
 
-  const clearCookies = accessToken || refreshToken
-    ? [clearCookieHeader(COOKIE_ACCESS_TOKEN, https), clearCookieHeader(COOKIE_REFRESH_TOKEN, https)]
-    : [];
-  return { authenticated: false, setCookies: clearCookies };
+  // Fallback to shared `.synlexa.com` web session cookie (`synlexa_session`),
+  // verified directly against Core `/v1/me` on the backend.
+  const staleStudioCookies =
+    accessToken || refreshToken
+      ? [clearCookieHeader(COOKIE_ACCESS_TOKEN, https), clearCookieHeader(COOKIE_REFRESH_TOKEN, https)]
+      : [];
+
+  if (sharedSession) {
+    const user = await fetchCoreMe(coreApiUrl, sharedSession, fetchImpl);
+    if (user) {
+      return {
+        authenticated: true,
+        accessToken: sharedSession,
+        user,
+        setCookies: staleStudioCookies,
+      };
+    }
+    return {
+      authenticated: false,
+      setCookies: [...staleStudioCookies, ...clearSharedSessionHeaders(url)],
+    };
+  }
+
+  return { authenticated: false, setCookies: staleStudioCookies };
 }
 
 function isBrowserNavigation(request: Request, pathname: string): boolean {
@@ -547,6 +715,7 @@ export async function handleStudioCloudRequest(
   const { pathname } = url;
   const https = isHttpsUrl(url);
   const cloudUrl = baseUrl(env.SYNLEXA_CLOUD_URL, DEFAULT_CLOUD_URL);
+  const coreApiUrl = baseUrl(env.SYNLEXA_CORE_API_URL, DEFAULT_CORE_API_URL);
 
   // Public health check
   if (pathname === '/health' && (request.method === 'GET' || request.method === 'HEAD')) {
@@ -563,6 +732,81 @@ export async function handleStudioCloudRequest(
     (request.method === 'GET' || request.method === 'HEAD')
   ) {
     return env.ASSETS.fetch(request);
+  }
+
+  // Direct email magic-link authentication endpoints on studio.synlexa.com
+  if (pathname === '/auth/magic-link/request' && request.method === 'POST') {
+    const body = (await request.json().catch(() => null)) as { email?: unknown } | null;
+    const email = typeof body?.email === 'string' ? body.email.trim() : '';
+    if (!email) {
+      return jsonNoStore({ ok: false, error: 'Email address is required' }, 422);
+    }
+    const coreRes = await fetchImpl(`${coreApiUrl}/v1/auth/magic-link/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    if (!coreRes.ok) {
+      const errJson = (await coreRes.json().catch(() => null)) as { error?: { message?: string } } | null;
+      return jsonNoStore(
+        { ok: false, error: errJson?.error?.message || 'Unable to send sign-in link' },
+        coreRes.status || 400,
+      );
+    }
+    return jsonNoStore({ ok: true, accepted: true }, 202);
+  }
+
+  if (pathname === '/auth/magic-link' && request.method === 'GET') {
+    return new Response(renderMagicLinkConfirmHtml(), {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'X-Robots-Tag': 'noindex, nofollow',
+      },
+    });
+  }
+
+  if (pathname === '/auth/magic-link/confirm' && request.method === 'POST') {
+    const body = (await request.json().catch(() => null)) as { token?: unknown } | null;
+    const token = typeof body?.token === 'string' ? body.token.trim() : '';
+    if (!/^[0-9a-f]{64}$/u.test(token)) {
+      return jsonNoStore({ ok: false, error: 'Sign-in link is invalid or has expired' }, 400);
+    }
+    const coreRes = await fetchImpl(`${coreApiUrl}/v1/auth/magic-link/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    const coreJson = (await coreRes.json().catch(() => null)) as {
+      ok?: boolean;
+      data?: { token?: string; mfaRequired?: boolean; challenge?: string };
+      error?: { message?: string };
+    } | null;
+    if (!coreRes.ok || !coreJson?.ok || !coreJson.data) {
+      return jsonNoStore(
+        { ok: false, error: coreJson?.error?.message || 'Sign-in link is invalid or has expired' },
+        coreRes.status || 400,
+      );
+    }
+    if (coreJson.data.mfaRequired && coreJson.data.challenge) {
+      return jsonNoStore({
+        ok: true,
+        mfaRequired: true,
+        challenge: coreJson.data.challenge,
+        redirectTo: `${cloudUrl}/auth/two-factor?challenge=${encodeURIComponent(coreJson.data.challenge)}&next=studio`,
+      });
+    }
+    const sessionToken = coreJson.data.token;
+    if (!sessionToken) {
+      return jsonNoStore({ ok: false, error: 'Authentication response missing session token' }, 502);
+    }
+    const domain = resolveSharedCookieDomain(url);
+    return jsonNoStore({ ok: true }, 200, [
+      clearCookieHeader(COOKIE_PKCE, https),
+      serializeCookie(COOKIE_SHARED_SESSION, sessionToken, SHARED_SESSION_TTL_SECONDS, https, domain),
+    ]);
   }
 
   // Initiate server-side PKCE authorization flow with www.synlexa.com
@@ -664,21 +908,29 @@ export async function handleStudioCloudRequest(
     return new Response(null, { status: 302, headers });
   }
 
-  // Logout: revoke server-side and wipe HTTP-only cookies
+  // Logout: revoke server-side and wipe HTTP-only cookies (PKCE + shared session)
   if (pathname === '/auth/logout' && (request.method === 'POST' || request.method === 'GET')) {
     const cookies = parseCookies(request.headers.get('Cookie'));
-    const token = cookies[COOKIE_REFRESH_TOKEN] || cookies[COOKIE_ACCESS_TOKEN] || '';
-    if (token) {
+    const studioToken = cookies[COOKIE_REFRESH_TOKEN] || cookies[COOKIE_ACCESS_TOKEN] || '';
+    const sharedSession = cookies[COOKIE_SHARED_SESSION] || '';
+    if (studioToken) {
       await fetchImpl(`${cloudUrl}/api/studio/revoke`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ token }).toString(),
+        body: new URLSearchParams({ token: studioToken }).toString(),
+      }).catch(() => null);
+    }
+    if (sharedSession) {
+      await fetchImpl(`${coreApiUrl}/v1/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sharedSession}` },
       }).catch(() => null);
     }
     const clearAll = [
       clearCookieHeader(COOKIE_PKCE, https),
       clearCookieHeader(COOKIE_ACCESS_TOKEN, https),
       clearCookieHeader(COOKIE_REFRESH_TOKEN, https),
+      ...clearSharedSessionHeaders(url),
     ];
     if (request.method === 'POST') {
       return jsonNoStore({ ok: true }, 200, clearAll);

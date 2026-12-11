@@ -13,7 +13,7 @@ npm install @synlexa/wasm-bridge
 npm install @synlexa/wasm-bridge --@synlexa:registry=https://npm.pkg.github.com
 
 # Or direct release tarball:
-npm install https://github.com/Synlexa/synlexa-studio/releases/download/v0.4.7/synlexa-wasm-bridge-0.4.7.tgz
+npm install https://github.com/Synlexa/synlexa-studio/releases/download/v0.4.8/synlexa-wasm-bridge-0.4.8.tgz
 ```
 
 ## Example Usage
