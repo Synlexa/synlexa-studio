@@ -51,8 +51,11 @@ export const STUDIO_AUTH_REFRESH_KEY = 'synlexa.studio.auth.refresh';
 export const STUDIO_AUTH_EXPIRES_KEY = 'synlexa.studio.auth.expires_at';
 /** Tauri event emitted by apps/desktop/src-tauri when the OS opens a deep link. */
 export const STUDIO_DEEP_LINK_EVENT = 'studio-auth-callback';
-/** Pending handshakes expire after 10 minutes. */
-export const STUDIO_AUTH_PENDING_TTL_MS = 10 * 60 * 1000;
+/**
+ * Pending handshakes expire after 30 minutes: long enough for a new user to
+ * create an account and confirm their email before returning to Studio.
+ */
+export const STUDIO_AUTH_PENDING_TTL_MS = 30 * 60 * 1000;
 
 const VERIFIER_CHARSET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
 const VERIFIER_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/;
@@ -307,12 +310,14 @@ export function buildStudioConnectUrl(opts: {
   webOrigin: string;
   /** Tells synlexa.com which return path to offer (desktop deep link vs. this browser). */
   platform?: StudioPlatform;
+  /** Overrides the default `${webOrigin}/?studio_auth=callback` web return URI. */
+  webRedirectUri?: string;
 }): string {
   const url = new URL(STUDIO_AUTH_BASE);
   url.searchParams.set('mode', opts.mode);
   url.searchParams.set('client', STUDIO_CLIENT_ID);
   url.searchParams.set('redirect_uri', STUDIO_DEEP_LINK_REDIRECT);
-  url.searchParams.set('web_redirect_uri', buildWebRedirectUri(opts.webOrigin));
+  url.searchParams.set('web_redirect_uri', opts.webRedirectUri ?? buildWebRedirectUri(opts.webOrigin));
   url.searchParams.set('code_challenge', opts.codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
   url.searchParams.set('state', opts.state);
@@ -322,7 +327,14 @@ export function buildStudioConnectUrl(opts: {
 
 export async function beginStudioAuth(
   mode: StudioAuthMode,
-  opts: { webOrigin?: string; storage?: StorageLike; now?: () => Date; platform?: StudioPlatform } = {},
+  opts: {
+    webOrigin?: string;
+    storage?: StorageLike;
+    now?: () => Date;
+    platform?: StudioPlatform;
+    /** Return URI on the local Studio host (native desktop relay); must be http(s). */
+    webRedirectUri?: string;
+  } = {},
 ): Promise<{ url: string; pending: PendingStudioAuth }> {
   if (mode !== 'signin' && mode !== 'signup') {
     throw new StudioAuthError('INVALID_CALLBACK', 'Unsupported Studio auth mode.');
@@ -331,6 +343,19 @@ export async function beginStudioAuth(
   const now = opts.now ?? (() => new Date());
   const browserOrigin = (globalThis as { location?: { origin?: string } }).location?.origin;
   const webOrigin = opts.webOrigin ?? (browserOrigin && browserOrigin !== 'null' ? browserOrigin : 'http://localhost:5173');
+  let webRedirectUri = buildWebRedirectUri(webOrigin);
+  if (opts.webRedirectUri !== undefined) {
+    let parsedRedirect: URL;
+    try {
+      parsedRedirect = new URL(opts.webRedirectUri);
+    } catch {
+      throw new StudioAuthError('INVALID_CALLBACK', 'Studio web return URI is not a valid URL.');
+    }
+    if (parsedRedirect.protocol !== 'http:' && parsedRedirect.protocol !== 'https:') {
+      throw new StudioAuthError('INVALID_CALLBACK', 'Studio web return URI must be http(s).');
+    }
+    webRedirectUri = parsedRedirect.toString();
+  }
   const codeVerifier = generateCodeVerifier();
   const codeChallenge = await computeCodeChallengeS256(codeVerifier);
   const state = generateState();
@@ -340,11 +365,18 @@ export async function beginStudioAuth(
     codeVerifier,
     codeChallenge,
     redirectUri: STUDIO_DEEP_LINK_REDIRECT,
-    webRedirectUri: buildWebRedirectUri(webOrigin),
+    webRedirectUri,
     createdAtUtc: now().toISOString(),
   };
   storage.setItem(STUDIO_AUTH_PENDING_KEY, JSON.stringify(pending));
-  const url = buildStudioConnectUrl({ mode, state, codeChallenge, webOrigin, platform: opts.platform });
+  const url = buildStudioConnectUrl({
+    mode,
+    state,
+    codeChallenge,
+    webOrigin,
+    platform: opts.platform,
+    webRedirectUri,
+  });
   return { url, pending };
 }
 
@@ -544,7 +576,7 @@ export async function completeStudioAuth(
   const age = now().getTime() - created;
   if (!Number.isFinite(created) || age < -60_000 || age > STUDIO_AUTH_PENDING_TTL_MS) {
     clearPendingStudioAuth(storage);
-    throw new StudioAuthError('EXPIRED', 'The pending Studio sign-in expired (10 minute limit). Please start again.');
+    throw new StudioAuthError('EXPIRED', 'The pending Studio sign-in expired (30 minute limit). Please start again.');
   }
 
   const recomputed = VERIFIER_PATTERN.test(pending.codeVerifier)
@@ -814,144 +846,76 @@ export function isDesktopShell(): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Web popup sign-in
+// Web sign-in in a new browser tab
 // ---------------------------------------------------------------------------
 
-/** window.name of the sign-in popup; lets the popup recognise itself after the synlexa.com round trip. */
-export const STUDIO_AUTH_POPUP_NAME = 'synlexa-studio-signin';
-export const STUDIO_AUTH_POPUP_ACTIVE_KEY = 'synlexa.studio.auth.popup_active';
-export const STUDIO_AUTH_RELAY_KEY = 'synlexa.studio.auth.callback_relay';
-const STUDIO_AUTH_CHANNEL = 'synlexa-studio-auth';
-const STUDIO_AUTH_MESSAGE = 'synlexa-studio-auth-callback';
-
-export function clearPopupActiveMarker(): void {
+/**
+ * Opens a regular new browser tab (not a popup window) for synlexa.com.
+ * Call synchronously from the click handler so the browser allows it, then set
+ * `tab.location.href` once the connect URL is ready. Returns null when blocked.
+ *
+ * The callback lands in that tab, which completes sign-in itself (the pending
+ * handshake is mirrored to localStorage); the Studio tab that started sign-in
+ * picks the session up through the `storage` event. This also works when a new
+ * user signs up and opens the email confirmation link in yet another tab.
+ */
+export function openSignInTab(): Window | null {
+  if (typeof window === 'undefined' || typeof window.open !== 'function') return null;
   try {
-    window.localStorage?.removeItem(STUDIO_AUTH_POPUP_ACTIVE_KEY);
+    return window.open('about:blank', '_blank');
   } catch {
-    /* ignore */
+    return null;
   }
 }
 
-/** Opens synlexa.com in a centred popup. Returns null when the browser blocked it. */
-export function openSignInPopup(url: string): Window | null {
-  if (typeof window === 'undefined' || typeof window.open !== 'function') return null;
-  const w = 480;
-  const h = 720;
-  const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - w) / 2));
-  const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - h) / 2));
-  const popup = window.open(url, STUDIO_AUTH_POPUP_NAME, `popup=yes,width=${w},height=${h},left=${left},top=${top}`);
-  if (popup) {
-    try {
-      window.localStorage?.setItem(STUDIO_AUTH_POPUP_ACTIVE_KEY, String(Date.now()));
-    } catch {
-      /* ignore */
-    }
-  }
-  return popup;
+// ---------------------------------------------------------------------------
+// Native desktop host (macOS WKWebView shell): system browser + local relay
+// ---------------------------------------------------------------------------
+
+/** Marker the native macOS shell appends to the WKWebView user agent. */
+export const NATIVE_SHELL_UA_MARKER = 'SynlexaStudioNative';
+/** Where synlexa.com returns in the system browser; served by the native host. */
+export const NATIVE_AUTH_CALLBACK_PATH = '/auth/native-callback';
+/** One-shot endpoint on the native host that hands the callback to the app. */
+export const NATIVE_AUTH_RELAY_PATH = '/__studio/auth-relay';
+
+/**
+ * True inside the native desktop shell, whose web view does not share cookies
+ * or storage with the user's browser. Sign-in there opens the system browser
+ * and the local host relays the callback back to the app.
+ */
+export function isNativeDesktopShell(): boolean {
+  const ua = (globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent ?? '';
+  return ua.includes(NATIVE_SHELL_UA_MARKER);
+}
+
+export function buildNativeCallbackUri(origin: string): string {
+  return `${normalizeOrigin(origin)}${NATIVE_AUTH_CALLBACK_PATH}`;
 }
 
 /**
- * Called on page load. When this window is the sign-in popup and the URL is a
- * Studio web callback, hands the callback to the Studio window that opened it
- * (BroadcastChannel, localStorage relay event, plus postMessage to the opener)
- * and returns true so the caller closes immediately instead of booting the app.
+ * Asks the native host whether the system browser delivered a callback.
+ * Returns a web callback URI for `completeStudioAuth`, or null when none yet.
  */
-export function relayPopupCallback(href: string): boolean {
-  if (typeof window === 'undefined') return false;
-  const cb = consumeWebCallbackFromLocation(href);
-  if (!cb) return false;
-  const opener = window.opener as Window | null;
-  let popupMarkerFresh = false;
-  try {
-    const rawTs = window.localStorage?.getItem(STUDIO_AUTH_POPUP_ACTIVE_KEY);
-    if (rawTs) {
-      const ts = Number(rawTs);
-      popupMarkerFresh = Number.isFinite(ts) && Date.now() - ts <= STUDIO_AUTH_PENDING_TTL_MS;
-    }
-  } catch {
-    popupMarkerFresh = false;
-  }
-  const smallPopupWindow =
-    window.outerWidth > 0 &&
-    window.outerWidth <= 620 &&
-    window.outerHeight > 0 &&
-    window.outerHeight <= 860;
-  const isPopup =
-    window.name === STUDIO_AUTH_POPUP_NAME ||
-    Boolean(opener) ||
-    popupMarkerFresh ||
-    smallPopupWindow;
-  if (!isPopup) return false;
-
-  clearPopupActiveMarker();
-  const message = { type: STUDIO_AUTH_MESSAGE, href: cb, ts: Date.now() };
-  let delivered = false;
-  try {
-    if (typeof BroadcastChannel === 'function') {
-      const ch = new BroadcastChannel(STUDIO_AUTH_CHANNEL);
-      ch.postMessage(message);
-      ch.close();
-      delivered = true;
-    }
-  } catch {
-    /* ignore */
-  }
-  try {
-    if (window.localStorage) {
-      window.localStorage.setItem(STUDIO_AUTH_RELAY_KEY, JSON.stringify(message));
-      delivered = true;
-    }
-  } catch {
-    /* ignore */
-  }
-  try {
-    if (opener && !opener.closed) {
-      opener.postMessage(message, window.location.origin);
-      delivered = true;
-    }
-  } catch {
-    /* ignore */
-  }
-  return delivered;
-}
-
-/** Listens (in the main Studio window) for callbacks relayed by the sign-in popup. */
-export function subscribePopupCallback(cb: (href: string) => void): () => void {
-  if (typeof window === 'undefined') return () => {};
-  let last = '';
-  const handle = (data: unknown) => {
-    if (!data || typeof data !== 'object') return;
-    const d = data as { type?: unknown; href?: unknown };
-    if (d.type !== STUDIO_AUTH_MESSAGE || typeof d.href !== 'string' || d.href === last) return;
-    last = d.href;
-    cb(d.href);
-  };
-  const onMessage = (e: MessageEvent) => {
-    if (e.origin === window.location.origin) handle(e.data);
-  };
-  const onStorage = (e: StorageEvent) => {
-    if (e.key !== STUDIO_AUTH_RELAY_KEY || !e.newValue) return;
-    try {
-      handle(JSON.parse(e.newValue));
-      window.localStorage?.removeItem(STUDIO_AUTH_RELAY_KEY);
-    } catch {
-      /* ignore */
-    }
-  };
-  window.addEventListener('message', onMessage);
-  window.addEventListener('storage', onStorage);
-  let ch: BroadcastChannel | null = null;
-  try {
-    if (typeof BroadcastChannel === 'function') {
-      ch = new BroadcastChannel(STUDIO_AUTH_CHANNEL);
-      ch.onmessage = (e) => handle(e.data);
-    }
-  } catch {
-    ch = null;
-  }
-  return () => {
-    window.removeEventListener('message', onMessage);
-    window.removeEventListener('storage', onStorage);
-    ch?.close();
-  };
+export async function pollNativeAuthRelay(
+  origin: string,
+  fetchImpl: typeof fetch | undefined = (globalThis as { fetch?: typeof fetch }).fetch,
+): Promise<string | null> {
+  if (typeof fetchImpl !== 'function') return null;
+  const res = await fetchImpl(`${normalizeOrigin(origin)}${NATIVE_AUTH_RELAY_PATH}`, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: { Accept: 'application/json' },
+  });
+  if (res.status !== 200) return null;
+  const body: unknown = await res.json().catch(() => null);
+  const query =
+    body && typeof body === 'object' && typeof (body as { query?: unknown }).query === 'string'
+      ? ((body as { query: string }).query)
+      : '';
+  if (!query || query.length > 8192) return null;
+  const params = new URLSearchParams(query);
+  params.delete('studio_auth');
+  const rest = params.toString();
+  return `${normalizeOrigin(origin)}/?studio_auth=callback${rest ? `&${rest}` : ''}`;
 }

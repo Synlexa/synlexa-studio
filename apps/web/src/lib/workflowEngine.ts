@@ -264,33 +264,125 @@ export function topologicalSortWorkflow(graph: WorkflowGraph): WorkflowNode[] {
   return ordered;
 }
 
+function shellQuote(value: unknown, fallback = ''): string {
+  const raw = value === undefined || value === null ? fallback : String(value);
+  const clean = raw.replace(/[\r\n\0`$|;&<>\\]/g, '').trim();
+  return clean.replace(/'/g, "'\\''");
+}
+
+function safeSlug(value: string): string {
+  return value.replace(/[^A-Za-z0-9_]/g, '_');
+}
+
+function parentIdsMap(graph: WorkflowGraph): Map<string, string[]> {
+  const parents = new Map<string, string[]>();
+  for (const n of graph.nodes) parents.set(n.id, []);
+  for (const e of graph.edges) {
+    parents.get(e.to)?.push(e.from);
+  }
+  return parents;
+}
+
+function nextflowScriptForNode(n: WorkflowNode, upstreamListExpr: string): string {
+  const out = `${n.id}_output.json`;
+  const p = n.params ?? {};
+  switch (n.kind) {
+    case 'load_structures':
+      return `sha256sum "\${params.reference}" "\${params.mobile}" > "${n.id}_checksums.sha256" 2>/dev/null || shasum -a 256 "\${params.reference}" "\${params.mobile}" > "${n.id}_checksums.sha256"
+  printf '{"node":"%s","kind":"load_structures","reference":"%s","mobile":"%s","smiles":"%s","ruo":true}\\n' \\
+    "${safeSlug(n.id)}" "\${params.reference}" "\${params.mobile}" "\${params.smiles}" > "${out}"`;
+    case 'kabsch_compare':
+      return `studio-cli superpose --ref "\${params.reference}" --mob "\${params.mobile}" --out "${out}"`;
+    case 'rdkit_prep':
+      return `studio-cli smiles --smiles "\${params.smiles}" --out "${out}"`;
+    case 'vina_docking': {
+      const exh = Number(p.exhaustiveness) || 8;
+      const modes = Number(p.numModes) || 9;
+      return `vina --receptor "\${params.receptor}" --ligand "\${params.ligand}" --exhaustiveness ${exh} --num_modes ${modes} --out "${n.id}_poses.pdbqt"
+  printf '{"node":"%s","kind":"vina_docking","exhaustiveness":%d,"numModes":%d,"poses":"%s_poses.pdbqt","ruo":true}\\n' \\
+    "${safeSlug(n.id)}" ${exh} ${modes} "${safeSlug(n.id)}" > "${out}"`;
+    }
+    case 'openmm_md': {
+      const steps = Number(p.steps) || 1000;
+      const temp = Number(p.temperatureK) || 300;
+      return `python3 -m synlexa_compute.adapters.openmm_md --pdb "\${params.reference}" --steps ${steps} --temperature-k ${temp} --out "${out}"`;
+    }
+    case 'boltz_predict': {
+      const msaFlag = p.useMsaServer === false ? '' : ' --use_msa_server';
+      return `boltz predict "\${params.boltz_input}" --out_dir "${n.id}_boltz"${msaFlag}
+  printf '{"node":"%s","kind":"boltz_predict","useMsaServer":%s,"outDir":"%s_boltz","ruo":true}\\n' \\
+    "${safeSlug(n.id)}" ${p.useMsaServer === false ? 'false' : 'true'} "${safeSlug(n.id)}" > "${out}"`;
+    }
+    case 'rfdiffusion_design': {
+      const contigs = shellQuote(p.contigs, '[A1-60/0 50-70]');
+      const numDesigns = Number(p.numDesigns) || 2;
+      return `python3 run_inference.py "inference.input_pdb=\${params.reference}" "contigmap.contigs=${contigs}" "inference.num_designs=${numDesigns}" "inference.output_prefix=${n.id}_design"
+  printf '{"node":"%s","kind":"rfdiffusion_design","numDesigns":%d,"prefix":"%s_design","ruo":true}\\n' \\
+    "${safeSlug(n.id)}" ${numDesigns} "${safeSlug(n.id)}" > "${out}"`;
+    }
+    case 'pyscf_qm': {
+      const functional = shellQuote(p.functional, 'B3LYP');
+      const basis = shellQuote(p.basis, 'sto-3g');
+      return `python3 -m synlexa_compute.adapters.pyscf_qm --smiles "\${params.smiles}" --functional "${functional}" --basis "${basis}" --out "${out}"`;
+    }
+    case 'export_report': {
+      const fmt = shellQuote(p.format, 'json');
+      return `python3 -c 'import json,sys; outs=[json.load(open(f)) for f in sys.argv[1:]]; print(json.dumps({"ruoNotice":"Research-Use-Only (RUO)","format":"${fmt}","steps":outs}, indent=2))' ${upstreamListExpr} > "${out}"`;
+    }
+  }
+}
+
 export function exportWorkflowToNextflow(graph: WorkflowGraph): string {
   const ordered = topologicalSortWorkflow(graph);
+  const parents = parentIdsMap(graph);
+
   const procs = ordered.map((n, idx) => {
     const spec = WORKFLOW_NODE_CATALOG[n.kind];
     const safeName = `${n.kind}_${idx + 1}`.toUpperCase();
+    const pids = parents.get(n.id) ?? [];
+    const inputBlock =
+      pids.length === 0
+        ? '    val init_trigger'
+        : pids.map((pid) => `    path ${safeSlug(pid)}_in`).join('\n');
+    const upstreamFiles = pids.map((pid) => `"${safeSlug(pid)}_in"`).join(' ');
+    const scriptBody = nextflowScriptForNode(n, upstreamFiles || '"init"');
     return `process ${safeName} {
   tag "${spec.label}"
   input:
-    val prev_meta
+${inputBlock}
   output:
     path "${n.id}_output.json"
   script:
   """
-  echo '{"node":"${n.id}","kind":"${n.kind}","tool":"${spec.toolName}","ruo":true}' > ${n.id}_output.json
+  ${scriptBody}
   """
 }`;
   });
 
+  const chanVar = new Map<string, string>();
   const calls = ordered.map((n, idx) => {
     const safeName = `${n.kind}_${idx + 1}`.toUpperCase();
-    return idx === 0 ? `  ch_0 = ${safeName}(Channel.of("init"))` : `  ch_${idx} = ${safeName}(ch_${idx - 1})`;
+    const varName = `ch_${safeSlug(n.id)}`;
+    chanVar.set(n.id, varName);
+    const pids = parents.get(n.id) ?? [];
+    if (pids.length === 0) {
+      return `  ${varName} = ${safeName}(Channel.of("init"))`;
+    }
+    const args = pids.map((pid) => chanVar.get(pid) ?? 'Channel.of("init")').join(', ');
+    return `  ${varName} = ${safeName}(${args})`;
   });
 
   return `#!/usr/bin/env nextflow
 // Synlexa Studio Exported Pipeline: ${graph.name}
 // ${RUO_HEADER}
 nextflow.enable.dsl=2
+
+params.reference = "reference.cif"
+params.mobile = "mobile.cif"
+params.receptor = "receptor.pdbqt"
+params.ligand = "ligand.pdbqt"
+params.smiles = "CC(=O)NC1=NN=C(S1)S(=O)(=O)N"
+params.boltz_input = "boltz_input.yaml"
 
 ${procs.join('\n\n')}
 
@@ -300,27 +392,84 @@ ${calls.join('\n')}
 `;
 }
 
+function snakemakeCommandForNode(n: WorkflowNode): string {
+  const p = n.params ?? {};
+  switch (n.kind) {
+    case 'load_structures':
+      return `"""sha256sum {config[reference]} {config[mobile]} > ${n.id}_checksums.sha256 2>/dev/null || shasum -a 256 {config[reference]} {config[mobile]} > ${n.id}_checksums.sha256 && printf '{{"node":"${safeSlug(n.id)}","kind":"load_structures","ruo":true}}\\n' > {output}"""`;
+    case 'kabsch_compare':
+      return `"""studio-cli superpose --ref {config[reference]} --mob {config[mobile]} --out {output}"""`;
+    case 'rdkit_prep':
+      return `"""studio-cli smiles --smiles "{config[smiles]}" --out {output}"""`;
+    case 'vina_docking': {
+      const exh = Number(p.exhaustiveness) || 8;
+      const modes = Number(p.numModes) || 9;
+      return `"""vina --receptor {config[receptor]} --ligand {config[ligand]} --exhaustiveness ${exh} --num_modes ${modes} --out ${n.id}_poses.pdbqt && printf '{{"node":"${safeSlug(n.id)}","kind":"vina_docking","exhaustiveness":${exh},"numModes":${modes},"ruo":true}}\\n' > {output}"""`;
+    }
+    case 'openmm_md': {
+      const steps = Number(p.steps) || 1000;
+      const temp = Number(p.temperatureK) || 300;
+      return `"""python3 -m synlexa_compute.adapters.openmm_md --pdb {config[reference]} --steps ${steps} --temperature-k ${temp} --out {output}"""`;
+    }
+    case 'boltz_predict': {
+      const msaFlag = p.useMsaServer === false ? '' : ' --use_msa_server';
+      return `"""boltz predict {config[boltz_input]} --out_dir ${n.id}_boltz${msaFlag} && printf '{{"node":"${safeSlug(n.id)}","kind":"boltz_predict","ruo":true}}\\n' > {output}"""`;
+    }
+    case 'rfdiffusion_design': {
+      const contigs = shellQuote(p.contigs, '[A1-60/0 50-70]');
+      const numDesigns = Number(p.numDesigns) || 2;
+      return `"""python3 run_inference.py "inference.input_pdb={config[reference]}" "contigmap.contigs=${contigs}" "inference.num_designs=${numDesigns}" "inference.output_prefix=${n.id}_design" && printf '{{"node":"${safeSlug(n.id)}","kind":"rfdiffusion_design","numDesigns":${numDesigns},"ruo":true}}\\n' > {output}"""`;
+    }
+    case 'pyscf_qm': {
+      const functional = shellQuote(p.functional, 'B3LYP');
+      const basis = shellQuote(p.basis, 'sto-3g');
+      return `"""python3 -m synlexa_compute.adapters.pyscf_qm --smiles "{config[smiles]}" --functional "${functional}" --basis "${basis}" --out {output}"""`;
+    }
+    case 'export_report': {
+      const fmt = shellQuote(p.format, 'json');
+      return `"""python3 -c 'import json,sys; outs=[json.load(open(f)) for f in sys.argv[1:]]; print(json.dumps({{"ruoNotice":"Research-Use-Only (RUO)","format":"${fmt}","steps":outs}}, indent=2))' {input} > {output}"""`;
+    }
+  }
+}
+
 export function exportWorkflowToSnakemake(graph: WorkflowGraph): string {
   const ordered = topologicalSortWorkflow(graph);
-  const finalOut = ordered.length > 0 ? `${ordered[ordered.length - 1].id}_output.json` : 'pipeline_done.json';
+  const parents = parentIdsMap(graph);
+  const childSet = new Set(graph.edges.map((e) => e.from));
+  const terminalOutputs = ordered
+    .filter((n) => !childSet.has(n.id))
+    .map((n) => `"${n.id}_output.json"`);
+  const allTargets = terminalOutputs.length > 0 ? terminalOutputs.join(', ') : '"pipeline_done.json"';
+
   const rules = ordered.map((n, idx) => {
     const spec = WORKFLOW_NODE_CATALOG[n.kind];
-    const inp = idx === 0 ? '' : `\n    input:\n        "${ordered[idx - 1].id}_output.json"`;
+    const pids = parents.get(n.id) ?? [];
+    const inp =
+      pids.length === 0
+        ? ''
+        : `\n    input:\n${pids.map((pid) => `        "${pid}_output.json"`).join(',\n')}`;
     return `rule step_${idx + 1}_${n.kind}:${inp}
     output:
         "${n.id}_output.json"
     message:
         "Running ${spec.label} (${spec.toolName})"
     shell:
-        """echo '{{"node": "${n.id}", "kind": "${n.kind}", "ruo": true}}' > {output}"""`;
+        ${snakemakeCommandForNode(n)}`;
   });
 
   return `# Synlexa Studio Exported Snakefile: ${graph.name}
 # ${RUO_HEADER}
 
+config.setdefault("reference", "reference.cif")
+config.setdefault("mobile", "mobile.cif")
+config.setdefault("receptor", "receptor.pdbqt")
+config.setdefault("ligand", "ligand.pdbqt")
+config.setdefault("smiles", "CC(=O)NC1=NN=C(S1)S(=O)(=O)N")
+config.setdefault("boltz_input", "boltz_input.yaml")
+
 rule all:
     input:
-        "${finalOut}"
+        ${allTargets}
 
 ${rules.join('\n\n')}
 `;

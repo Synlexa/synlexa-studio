@@ -15,11 +15,6 @@ import {
 } from '../lib/mcpServer';
 import { searchScientificWeb } from '../lib/webSearchConnector';
 import type { GeminiWorkspaceContext } from '../lib/geminiAgent';
-import {
-  relayPopupCallback,
-  STUDIO_AUTH_POPUP_ACTIVE_KEY,
-  STUDIO_AUTH_RELAY_KEY,
-} from '../lib/studioAuth';
 
 const TEST_WORKSPACE: GeminiWorkspaceContext = {
   refLabel: '3HS4.cif',
@@ -175,38 +170,5 @@ describe('Scientific Web Search Connector (RUO)', () => {
     expect(result.origin).toBe('offline-fallback');
     expect(result.hits.length).toBeGreaterThan(0);
     expect(result.hits[0].identifier).toBe('PDB:3HS4');
-  });
-});
-
-describe('Popup Sign-In Relay & Closing Guard', () => {
-  it('relays popup callback via localStorage marker even when window.opener and window.name are cleared', () => {
-    const prevWindow = (globalThis as { window?: unknown }).window;
-    const store = new Map<string, string>();
-    store.set(STUDIO_AUTH_POPUP_ACTIVE_KEY, String(Date.now()));
-    (globalThis as { window?: unknown }).window = {
-      name: '',
-      opener: null,
-      outerWidth: 1200,
-      outerHeight: 900,
-      location: { origin: 'http://127.0.0.1:4179' },
-      localStorage: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => store.set(k, v),
-        removeItem: (k: string) => store.delete(k),
-      },
-    };
-    try {
-      const ok = relayPopupCallback(
-        'http://127.0.0.1:4179/?studio_auth=callback&code=abc123&state=xyz789',
-      );
-      expect(ok).toBe(true);
-      expect(store.has(STUDIO_AUTH_POPUP_ACTIVE_KEY)).toBe(false);
-      const relayed = JSON.parse(store.get(STUDIO_AUTH_RELAY_KEY) || '{}') as {
-        href?: string;
-      };
-      expect(relayed.href).toContain('code=abc123');
-    } finally {
-      (globalThis as { window?: unknown }).window = prevWindow;
-    }
   });
 });

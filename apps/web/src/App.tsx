@@ -139,17 +139,19 @@ import { clearRunHistory, loadRunHistory, saveRunHistoryEntry, type RunHistoryEn
 import { findStarter, type StarterPreset } from './lib/starterPresets';
 import {
   beginStudioAuth,
+  buildNativeCallbackUri,
   clearPendingStudioAuth,
-  clearPopupActiveMarker,
   completeStudioAuth,
   consumeWebCallbackFromLocation,
   isDesktopShell,
+  isNativeDesktopShell,
   loadStudioSession,
-  openSignInPopup,
+  openSignInTab,
   openStudioConnectUrl,
+  pollNativeAuthRelay,
+  STUDIO_AUTH_PENDING_TTL_MS,
   STUDIO_AUTH_SESSION_KEY,
   subscribeDesktopDeepLink,
-  subscribePopupCallback,
   type StudioAuthMode,
   type StudioSession,
 } from './lib/studioAuth';
@@ -283,7 +285,8 @@ export function App() {
   const [dbExplorerOpen, setDbExplorerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [signInPending, setSignInPending] = useState(false);
-  const signInPopupRef = useRef<Window | null>(null);
+  const signInTabRef = useRef<Window | null>(null);
+  const nativeRelayFinishRef = useRef<((uri: string) => void) | null>(null);
   const [authSession, setAuthSession] = useState<StudioSession | null>(() => loadStudioSession());
   const [activeStarterId, setActiveStarterId] = useState<string | null>(null);
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
@@ -741,26 +744,27 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Auth callbacks: popup relay (web), full-page redirect fallback (web), deep link (desktop)
+  // Auth callbacks: this tab is the callback tab (web), another tab finished
+  // sign-in (storage event), native host relay (macOS shell), deep link (Tauri).
   useEffect(() => {
-    const closePopup = () => {
-      clearPopupActiveMarker();
-      try {
-        signInPopupRef.current?.close();
-      } catch {
-        /* ignore */
-      }
-      signInPopupRef.current = null;
+    const closeSignInTab = () => {
+      const tab = signInTabRef.current;
+      signInTabRef.current = null;
+      if (!tab) return;
+      // Let the sign-in tab finish writing the session before closing it.
+      window.setTimeout(() => {
+        try {
+          if (!tab.closed) tab.close();
+        } catch {
+          /* ignore */
+        }
+      }, 400);
     };
     const finish = (uri: string, fromRedirect: boolean) => {
-      if (!fromRedirect) closePopup();
       void completeStudioAuth(uri)
         .then((sess) => {
           setAuthSession(sess);
           setAiConfig(loadAiConfig());
-          if (fromRedirect) {
-            window.history.replaceState({}, '', `${window.location.pathname}${window.location.hash}` || '/');
-          }
           const who = sess.displayName ?? sess.email;
           toast(
             sess.serverVerified
@@ -771,72 +775,132 @@ export function App() {
         })
         .catch((err) => toast(err instanceof Error ? err.message : String(err), 'error'))
         .finally(() => {
+          if (fromRedirect) {
+            window.history.replaceState({}, '', `${window.location.pathname}${window.location.hash}` || '/');
+          }
           setSignInPending(false);
-          closePopup();
+          closeSignInTab();
         });
     };
     const cbUri = consumeWebCallbackFromLocation(window.location.href);
     if (cbUri) finish(cbUri, true);
-    const offPopup = subscribePopupCallback((href) => finish(href, false));
     const offDeepLink = subscribeDesktopDeepLink((uri) => finish(uri, false));
-    // Another Studio window (or a popup that lost its opener) signed in or out.
+    nativeRelayFinishRef.current = (uri) => finish(uri, false);
+    // Another Studio tab (e.g. the sign-in tab) signed in or out.
     const onStorage = (e: StorageEvent) => {
       if (e.key !== STUDIO_AUTH_SESSION_KEY) return;
-      setAuthSession(loadStudioSession());
+      const sess = loadStudioSession();
+      setAuthSession(sess);
       setAiConfig(loadAiConfig());
       setSignInPending(false);
+      if (sess && signInTabRef.current) {
+        closeSignInTab();
+        try {
+          window.focus();
+        } catch {
+          /* ignore */
+        }
+        const who = sess.displayName ?? sess.email;
+        toast(`Signed in${who ? ` as ${who}` : ''}`, sess.serverVerified ? 'success' : 'warn');
+      }
     };
     window.addEventListener('storage', onStorage);
     return () => {
-      offPopup();
       offDeepLink();
+      nativeRelayFinishRef.current = null;
       window.removeEventListener('storage', onStorage);
     };
   }, [toast]);
 
-  // Stop waiting if the user closes the sign-in popup without finishing.
+  // Native macOS shell: sign-in runs in the system browser, which returns to the
+  // local Studio host; poll the host's one-shot relay until it hands us the callback.
   useEffect(() => {
-    if (!signInPending || !signInPopupRef.current) return;
+    if (!signInPending || !isNativeDesktopShell()) return;
+    let stopped = false;
+    let inFlight = false;
+    const started = Date.now();
     const timer = window.setInterval(() => {
-      const popup = signInPopupRef.current;
-      if (popup && popup.closed) {
+      if (stopped || inFlight) return;
+      if (Date.now() - started > STUDIO_AUTH_PENDING_TTL_MS) {
+        stopped = true;
         window.clearInterval(timer);
-        // Give a relayed callback a moment to arrive before giving up.
+        setSignInPending(false);
+        return;
+      }
+      inFlight = true;
+      void pollNativeAuthRelay(window.location.origin)
+        .then((uri) => {
+          if (!uri || stopped) return;
+          stopped = true;
+          window.clearInterval(timer);
+          nativeRelayFinishRef.current?.(uri);
+        })
+        .catch(() => {
+          /* host busy; try again */
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 1500);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [signInPending]);
+
+  // Stop waiting if the user closes the sign-in tab without finishing. A new
+  // account may still finish from the email-confirmation tab: the storage
+  // listener above picks that session up whenever it lands.
+  useEffect(() => {
+    if (!signInPending || !signInTabRef.current) return;
+    const timer = window.setInterval(() => {
+      const tab = signInTabRef.current;
+      if (tab && tab.closed) {
+        window.clearInterval(timer);
         window.setTimeout(() => {
-          if (signInPopupRef.current === popup) {
-            signInPopupRef.current = null;
+          if (signInTabRef.current === tab) {
+            signInTabRef.current = null;
             setSignInPending(false);
           }
         }, 1500);
       }
-    }, 500);
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [signInPending]);
 
-  /** Opens synlexa.com: a popup on the web (opened synchronously so it is not blocked), the system browser on desktop. */
+  /**
+   * Opens synlexa.com so the user can sign in or create an account:
+   * - web: a regular new browser tab (opened synchronously so it is not blocked);
+   * - native macOS shell: the system browser, returning through the local host;
+   * - Tauri: the system browser, returning through the deep link.
+   */
   const startSignIn = useCallback(
     (mode: StudioAuthMode) => {
-      const desktop = isDesktopShell();
-      const popup = desktop ? null : openSignInPopup('about:blank');
-      void beginStudioAuth(mode, { platform: desktop ? 'desktop' : 'web' })
+      const tauri = isDesktopShell();
+      const native = !tauri && isNativeDesktopShell();
+      const tab = tauri || native ? null : openSignInTab();
+      void beginStudioAuth(mode, {
+        platform: tauri ? 'desktop' : 'web',
+        webRedirectUri: native ? buildNativeCallbackUri(window.location.origin) : undefined,
+      })
         .then(async ({ url }) => {
-          if (desktop) {
+          if (tauri || native) {
             if (!(await openStudioConnectUrl(url))) throw new Error('Could not open your browser.');
             setSignInPending(true);
             return;
           }
-          if (popup && !popup.closed) {
-            popup.location.href = url;
-            popup.focus();
-            signInPopupRef.current = popup;
+          if (tab && !tab.closed) {
+            tab.location.href = url;
+            tab.focus();
+            signInTabRef.current = tab;
             setSignInPending(true);
           } else {
-            // Popup blocked: continue in this tab; the redirect back completes sign-in.
+            // New tab blocked: continue in this tab; the redirect back completes sign-in.
             window.location.assign(url);
           }
         })
         .catch((err) => {
-          popup?.close();
+          tab?.close();
           toast(err instanceof Error ? err.message : String(err), 'error');
         });
     },
@@ -844,13 +908,12 @@ export function App() {
   );
 
   const cancelSignIn = useCallback(() => {
-    clearPopupActiveMarker();
     try {
-      signInPopupRef.current?.close();
+      signInTabRef.current?.close();
     } catch {
       /* ignore */
     }
-    signInPopupRef.current = null;
+    signInTabRef.current = null;
     clearPendingStudioAuth();
     setSignInPending(false);
   }, []);

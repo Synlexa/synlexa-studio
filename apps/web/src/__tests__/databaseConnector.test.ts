@@ -5,6 +5,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { DatabaseExplorerModal } from '../components/DatabaseExplorerModal';
 import type { FixtureManifest } from '../lib/bioEngineClient';
 import {
+  alphafoldKinomeAnnotationsUrl,
+  alphafoldKinomeSubstratesUrl,
+  alphafoldKinomeSummaryUrl,
   alphafoldPredictionUrl,
   DB_LICENSES,
   importCompoundRecord,
@@ -558,6 +561,7 @@ describe('DatabaseExplorerModal SSR smoke', () => {
     );
     expect(openHtml).toContain('RCSB PDB');
     expect(openHtml).toContain('AlphaFold DB');
+    expect(openHtml).toContain('AlphaFold Kinome');
     expect(openHtml).toContain('UniProtKB');
     expect(openHtml).toContain('PubChem');
     expect(openHtml).toContain('ChEMBL');
@@ -608,6 +612,69 @@ describe('DatabaseExplorerModal SSR smoke', () => {
     expect(otRes.records).toHaveLength(1);
     expect(otRes.records[0].id).toBe('ENSG00000104267');
     expect(otRes.records[0].sourceUrl).toContain('platform.opentargets.org');
+  });
+
+  it('queries AlphaFold Kinome EMBL-EBI endpoints with CC BY-NC 4.0 provenance and offline guard', async () => {
+    expect(alphafoldKinomeAnnotationsUrl('p04637', 15)).toBe(
+      'https://alphafold.ebi.ac.uk/api/kinase-annotations/P04637?residue=15',
+    );
+    expect(alphafoldKinomeSummaryUrl('p50750')).toBe(
+      'https://alphafold.ebi.ac.uk/api/kinase-summary/P50750',
+    );
+    expect(alphafoldKinomeSubstratesUrl('p50750', 10)).toBe(
+      'https://alphafold.ebi.ac.uk/api/kinase-substrates/P50750?limit=10',
+    );
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === alphafoldKinomeAnnotationsUrl('P04637')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                substrate_accession: 'P04637',
+                substrate_description: 'Cellular tumor antigen p53',
+                unp_residue_number: 15,
+                unp_residue_name: 'S',
+                site_prediction_confidence: 2.85,
+                confidence_classification: 'very high',
+                kinases: [
+                  {
+                    kinase_accession: 'Q13315',
+                    kinase_name: 'ATM',
+                    kinase_family: 'PIKK',
+                    kinase_group: 'Atypical',
+                    score: 0.742,
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const afkRes = await searchDatabase('alphafold_kinome', 'P04637', {
+      fetchImpl: fetchMock,
+      now: FIXED_NOW,
+    });
+    expect(afkRes.origin).toBe('live-network');
+    expect(afkRes.records).toHaveLength(1);
+    expect(afkRes.records[0]).toMatchObject({
+      source: 'alphafold_kinome',
+      id: 'P04637:S15',
+      uniprotAccession: 'P04637',
+      license: DB_LICENSES.alphafold_kinome,
+    });
+    expect(afkRes.records[0].subtitle).toContain('ETD@10 2.85');
+    expect(afkRes.records[0].subtitle).toContain('ATM');
+
+    const offlineRes = await searchDatabase('alphafold_kinome', 'P04637', { offline: true });
+    expect(offlineRes.origin).toBe('pinned-local-cache');
+    expect(offlineRes.records).toHaveLength(0);
+    expect(offlineRes.warning).toContain('CC BY-NC 4.0');
   });
 });
 

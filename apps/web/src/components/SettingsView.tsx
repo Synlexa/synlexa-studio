@@ -77,7 +77,7 @@ interface SettingsViewProps {
   onPermissionsChange?: (next: ToolPermissionPolicyMap) => void;
   session: StudioSession | null;
   onSessionChange: (s: StudioSession | null) => void;
-  /** Starts the synlexa.com sign-in (popup on web, system browser on desktop). */
+  /** Starts the synlexa.com sign-in or sign-up (new browser tab on web, system browser on desktop). */
   onSignIn: (mode: 'signin' | 'signup') => void;
   onCancelSignIn: () => void;
   signInPending: boolean;
@@ -404,7 +404,8 @@ function AccountSection({
               <div>
                 <div className="text-base font-medium text-slate-100">Waiting for synlexa.com…</div>
                 <div className="text-sm text-slate-400">
-                  Finish signing in in the window that opened. Studio connects automatically.
+                  Finish in the browser tab that opened. New here? Create your account there and confirm
+                  your email; Studio connects automatically afterwards.
                 </div>
               </div>
             </div>
@@ -462,8 +463,12 @@ function AccountSection({
             ) : (
               <>
                 AI requests go directly from this browser to{' '}
-                {aiConfig.provider === 'anthropic' ? 'Anthropic' : 'Google'} using your own key, with a summary of the
-                loaded workspace.
+                {aiConfig.provider === 'anthropic'
+                  ? 'Anthropic'
+                  : aiConfig.provider === 'openai'
+                    ? 'OpenAI'
+                    : 'Google'}{' '}
+                using your own key, with a summary of the loaded workspace.
               </>
             )}
           </li>
@@ -574,8 +579,36 @@ function AiSection({
   const [results, setResults] = useState<Partial<Record<AiProviderId, { ok: boolean; msg: string }>>>({});
   const [vault, setVault] = useState(() => getVaultStatus());
   const [policies, setPolicies] = useState<ToolPermissionPolicyMap>(() => loadPermissionPolicies());
+  const [cloudEntitlements, setCloudEntitlements] = useState<StudioEntitlements | null>(null);
 
   useEffect(() => subscribeVault(() => setVault(getVaultStatus())), []);
+  useEffect(() => {
+    if (!session?.serverVerified) {
+      setCloudEntitlements(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchStudioEntitlements().then((data) => {
+      if (!cancelled) setCloudEntitlements(data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.serverVerified]);
+
+  const cloudModelOptions = useMemo(() => {
+    const base = [...AI_PROVIDERS.synlexa.models];
+    const allowed = cloudEntitlements?.allowedModels ?? [];
+    for (const id of allowed) {
+      if (!base.some((m) => m.id === id)) {
+        base.push({ id, label: id, note: 'Included in your Synlexa plan' });
+      }
+    }
+    return base.map((m) => ({
+      ...m,
+      allowed: allowed.length === 0 || allowed.includes(m.id),
+    }));
+  }, [cloudEntitlements]);
 
   const route = resolveActiveAiRoute(aiConfig);
   const routingPref: AiRoutingPreference = aiConfig.routingPreference ?? 'byok-first';
@@ -754,15 +787,26 @@ function AiSection({
               </Button>
             )}
           </FieldRow>
-          <FieldRow label="Model">
+          <FieldRow
+            label="Model"
+            hint={
+              cloudEntitlements
+                ? `Plan: ${planDisplayName(cloudEntitlements.plan)}`
+                : undefined
+            }
+          >
             <div className="w-full @xl:w-80">
               <Select
-                value={aiConfig.synlexa.model}
+                value={
+                  cloudModelOptions.some((m) => m.id === aiConfig.synlexa.model)
+                    ? aiConfig.synlexa.model
+                    : AI_PROVIDERS.synlexa.models[0]?.id ?? 'gemini-3.1-flash-lite'
+                }
                 onChange={(e) => onUpdateAiConfig({ synlexa: { model: e.target.value } })}
               >
-                {AI_PROVIDERS.synlexa.models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label} — {m.note}
+                {cloudModelOptions.map((m) => (
+                  <option key={m.id} value={m.id} disabled={!m.allowed}>
+                    {m.label} — {m.allowed ? m.note : 'Upgrade plan to use'}
                   </option>
                 ))}
               </Select>

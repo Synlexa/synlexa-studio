@@ -75,6 +75,12 @@ const SOURCE_TABS: Array<{
     examples: ['P00918', 'P0CG48', 'P68871', 'P61626'],
   },
   {
+    id: 'alphafold_kinome',
+    label: 'AlphaFold Kinome',
+    hint: 'Ser/Thr kinase-substrate 3D predictions (CC BY-NC 4.0)',
+    examples: ['P04637', 'P10636', 'P50750', 'O00267'],
+  },
+  {
     id: 'uniprot',
     label: 'UniProtKB',
     hint: 'Protein accessions & annotations (CC-BY-4.0)',
@@ -102,7 +108,7 @@ const SOURCE_TABS: Array<{
 
 function SourceIcon({ source }: { source: DbSource }) {
   if (source === 'rcsb') return <Layers className="h-3.5 w-3.5" />;
-  if (source === 'alphafold') return <Atom className="h-3.5 w-3.5" />;
+  if (source === 'alphafold' || source === 'alphafold_kinome') return <Atom className="h-3.5 w-3.5" />;
   if (source === 'uniprot') return <Dna className="h-3.5 w-3.5" />;
   return <FlaskConical className="h-3.5 w-3.5" />;
 }
@@ -652,7 +658,7 @@ export function DatabaseExplorerModal({
                         </>
                       )}
 
-                      {record.source === 'uniprot' && (
+                      {(record.source === 'uniprot' || record.source === 'alphafold_kinome') && (
                         <button
                           type="button"
                           disabled={busyRecordKey !== null}

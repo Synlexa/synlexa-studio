@@ -14,12 +14,20 @@
 
 import { sha256HexUniversal } from './sha256';
 
-export type DbSource = 'rcsb' | 'alphafold' | 'uniprot' | 'pubchem' | 'chembl' | 'opentargets';
+export type DbSource =
+  | 'rcsb'
+  | 'alphafold'
+  | 'alphafold_kinome'
+  | 'uniprot'
+  | 'pubchem'
+  | 'chembl'
+  | 'opentargets';
 export type RecordOrigin = 'live-network' | 'pinned-local-cache';
 
 export const DB_SOURCE_LABELS: Record<DbSource, string> = {
   rcsb: 'RCSB PDB',
   alphafold: 'AlphaFold DB',
+  alphafold_kinome: 'AlphaFold Kinome',
   uniprot: 'UniProtKB',
   pubchem: 'PubChem',
   chembl: 'ChEMBL',
@@ -29,6 +37,7 @@ export const DB_SOURCE_LABELS: Record<DbSource, string> = {
 export const DB_LICENSES: Record<DbSource, string> = {
   rcsb: 'CC0-1.0',
   alphafold: 'CC-BY-4.0',
+  alphafold_kinome: 'CC BY-NC 4.0 (https://alphafold.ebi.ac.uk/terms)',
   uniprot: 'CC-BY-4.0',
   pubchem: 'Public domain (NCBI/PubChem data policy)',
   chembl: 'CC-BY-SA-3.0',
@@ -223,6 +232,23 @@ export function alphafoldPredictionUrl(accession: string): string {
 
 export function alphafoldEntryPageUrl(accession: string): string {
   return `https://alphafold.ebi.ac.uk/entry/${normalizeUniProtAccession(accession)}`;
+}
+
+export function alphafoldKinomeAnnotationsUrl(accession: string, residue?: number): string {
+  const base = `https://alphafold.ebi.ac.uk/api/kinase-annotations/${encodeURIComponent(normalizeUniProtAccession(accession))}`;
+  if (typeof residue === 'number' && Number.isInteger(residue) && residue > 0) {
+    return `${base}?residue=${residue}`;
+  }
+  return base;
+}
+
+export function alphafoldKinomeSummaryUrl(kinaseAccession: string): string {
+  return `https://alphafold.ebi.ac.uk/api/kinase-summary/${encodeURIComponent(normalizeUniProtAccession(kinaseAccession))}`;
+}
+
+export function alphafoldKinomeSubstratesUrl(kinaseAccession: string, limit = 25): string {
+  const clamped = Math.max(1, Math.min(1000, Math.floor(limit) || 25));
+  return `https://alphafold.ebi.ac.uk/api/kinase-substrates/${encodeURIComponent(normalizeUniProtAccession(kinaseAccession))}?limit=${clamped}`;
 }
 
 export function uniprotSearchUrl(query: string): string {
@@ -789,6 +815,10 @@ async function searchOfflineCatalog(
   } else if (source === 'opentargets') {
     all = [];
     extraNote = ' Open Targets requires live network access (no offline target-disease dataset bundled).';
+  } else if (source === 'alphafold_kinome') {
+    all = [];
+    extraNote =
+      ' AlphaFold Kinome (pSer/pThr predictions; CC BY-NC 4.0) requires live network access to alphafold.ebi.ac.uk.';
   } else {
     // PubChem / ChEMBL offline fallback: load pinned /fixtures/pubchem-panel.json if pubchem.
     const base = normalizeFixturesBaseUrl(opts?.fixturesBaseUrl);
@@ -1194,13 +1224,154 @@ async function searchOpenTargetsLive(query: string, opts?: ConnectorOptions): Pr
   }));
 }
 
+async function searchAlphaFoldKinomeLive(query: string, opts?: ConnectorOptions): Promise<DbRecord[]> {
+  const fetchFn = getFetch(opts);
+  const retrievedAtUtc = getNowIso(opts);
+  let acc = extractUniProtAccession(query);
+  if (!acc) {
+    const upHits = await searchUniProtLive(query, opts);
+    acc = upHits[0]?.id ?? null;
+  }
+  if (!acc) return [];
+
+  const annUrl = alphafoldKinomeAnnotationsUrl(acc);
+  const annRes = await fetchFn(annUrl, { signal: opts?.signal });
+  if (annRes.ok) {
+    const envelope = (await annRes.json().catch(() => null)) as {
+      results?: Array<{
+        substrate_accession?: string;
+        substrate_description?: string;
+        unp_residue_number?: number;
+        unp_residue_name?: string;
+        site_prediction_confidence?: number;
+        confidence_classification?: string | null;
+        kinases?: Array<{
+          kinase_accession?: string;
+          kinase_name?: string;
+          kinase_family?: string;
+          kinase_group?: string;
+          score?: number;
+        }>;
+      }>;
+    } | null;
+    const rows = Array.isArray(envelope?.results) ? envelope.results : [];
+    if (rows.length > 0) {
+      const sorted = [...rows].sort(
+        (a, b) => (Number(b.site_prediction_confidence) || 0) - (Number(a.site_prediction_confidence) || 0),
+      );
+      return sorted.slice(0, RESULT_ROWS).map((entry) => {
+        const subAcc = (entry.substrate_accession || acc).trim().toUpperCase();
+        const pos = typeof entry.unp_residue_number === 'number' ? entry.unp_residue_number : null;
+        const resName = typeof entry.unp_residue_name === 'string' ? entry.unp_residue_name.trim().toUpperCase() : '';
+        const siteLabel = pos !== null ? `${resName || 'S/T'}${pos}` : 'Site';
+        const etd10 = parseFiniteNumber(entry.site_prediction_confidence);
+        const tier =
+          typeof entry.confidence_classification === 'string' && entry.confidence_classification.trim()
+            ? entry.confidence_classification.trim()
+            : 'uncalibrated';
+        const kinases = Array.isArray(entry.kinases)
+          ? [...entry.kinases].sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0))
+          : [];
+        const topK = kinases[0];
+        const topLabel = topK
+          ? `Top kinase: ${topK.kinase_name || topK.kinase_accession} (P=${typeof topK.score === 'number' ? topK.score.toFixed(3) : 'n/a'})`
+          : 'No Ser/Thr kinase score';
+        return {
+          source: 'alphafold_kinome',
+          id: `${subAcc}:${siteLabel}`,
+          title: entry.substrate_description?.trim()
+            ? `${entry.substrate_description.trim()} — ${siteLabel}`
+            : `${subAcc} ${siteLabel} (AlphaFold Kinome)`,
+          subtitle: [
+            etd10 !== null ? `ETD@10 ${etd10.toFixed(2)}` : null,
+            `tier: ${tier}`,
+            topLabel,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          organism: null,
+          length: null,
+          downloadUrl: null,
+          sourceUrl: alphafoldEntryPageUrl(subAcc),
+          license: DB_LICENSES.alphafold_kinome,
+          origin: 'live-network',
+          retrievedAtUtc,
+          uniprotAccession: subAcc,
+          dataRevision: 'AlphaFold Kinome (AF3 pSer/pThr)',
+          raw: entry,
+        };
+      });
+    }
+  } else if (annRes.status !== 404) {
+    throw new DatabaseHttpError(annRes.status, annUrl);
+  }
+
+  // If the accession is a kinase rather than a substrate (or returned 404/empty), query kinase substrates.
+  const subUrl = alphafoldKinomeSubstratesUrl(acc, RESULT_ROWS);
+  const subRes = await fetchFn(subUrl, { signal: opts?.signal });
+  if (subRes.status === 404) return [];
+  if (!subRes.ok) throw new DatabaseHttpError(subRes.status, subUrl);
+  const subJson = (await subRes.json().catch(() => null)) as {
+    results?: Array<{
+      substrate_accession?: string;
+      substrate_description?: string;
+      sites?: Array<{
+        residue_number?: number;
+        residue?: string;
+        kinase_score?: number;
+        site_prediction_confidence?: number;
+        confidence_classification?: string | null;
+      }>;
+    }>;
+  } | null;
+  const blocks = Array.isArray(subJson?.results) ? subJson.results : [];
+  const out: DbRecord[] = [];
+  for (const block of blocks) {
+    const subAcc = (block.substrate_accession || '').trim().toUpperCase();
+    if (!subAcc) continue;
+    const sites = Array.isArray(block.sites) ? block.sites : [];
+    const best = [...sites].sort((a, b) => (Number(b.kinase_score) || 0) - (Number(a.kinase_score) || 0))[0];
+    if (!best) continue;
+    const siteLabel = `${(best.residue || 'S/T').toUpperCase()}${best.residue_number ?? ''}`;
+    const prob = parseFiniteNumber(best.kinase_score);
+    const etd10 = parseFiniteNumber(best.site_prediction_confidence);
+    out.push({
+      source: 'alphafold_kinome',
+      id: `${subAcc}:${siteLabel}`,
+      title: block.substrate_description?.trim()
+        ? `${block.substrate_description.trim()} — ${siteLabel}`
+        : `${subAcc} ${siteLabel} (substrate of ${acc})`,
+      subtitle: [
+        `Kinase ${acc}`,
+        prob !== null ? `P=${prob.toFixed(3)}` : null,
+        etd10 !== null ? `ETD@10 ${etd10.toFixed(2)}` : null,
+        best.confidence_classification ? `tier: ${best.confidence_classification}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      organism: null,
+      length: null,
+      downloadUrl: null,
+      sourceUrl: alphafoldEntryPageUrl(subAcc),
+      license: DB_LICENSES.alphafold_kinome,
+      origin: 'live-network',
+      retrievedAtUtc,
+      uniprotAccession: subAcc,
+      dataRevision: 'AlphaFold Kinome (AF3 pSer/pThr)',
+      raw: block,
+    });
+    if (out.length >= RESULT_ROWS) break;
+  }
+  return out;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Public search & import API                                                */
 /* ------------------------------------------------------------------------- */
 
 /**
  * Queries one of the supported public databases (`rcsb`, `alphafold`,
- * `uniprot`, `pubchem`, `chembl`, `opentargets`), automatically falling back
+ * `alphafold_kinome`, `uniprot`, `pubchem`, `chembl`, `opentargets`), automatically falling back
  * to the pinned local fixture cache on offline mode, network failures, or HTTP 429 / 5xx.
  */
 export async function searchDatabase(
@@ -1223,6 +1394,8 @@ export async function searchDatabase(
       records = await searchRcsbLive(normalizedQuery, opts);
     } else if (source === 'alphafold') {
       records = await searchAlphaFoldLive(normalizedQuery, opts);
+    } else if (source === 'alphafold_kinome') {
+      records = await searchAlphaFoldKinomeLive(normalizedQuery, opts);
     } else if (source === 'uniprot') {
       records = await searchUniProtLive(normalizedQuery, opts);
     } else if (source === 'chembl') {

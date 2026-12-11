@@ -17,7 +17,7 @@ The client-side auth and assistant modules in [`apps/web/src/lib/studioAuth.ts`]
 
 | Endpoint (relative to `VITE_SYNLEXA_CLOUD_URL`) | Purpose |
 |---|---|
-| `/auth/studio-connect` | OAuth 2.0 Authorization Code + PKCE (`S256`) login initiation (`deep-link` or `web` popup callback) |
+| `/auth/studio-connect` | OAuth 2.0 Authorization Code + PKCE (`S256`) login initiation (`deep-link`, `web` new-tab callback, or native-host `/auth/native-callback` relay); new users can sign up and confirm their email before returning |
 | `/api/studio/token` | Exchanges PKCE `code` + `code_verifier` (or a refresh token) for a scoped 1-hour access token and a rotating 30-day refresh token; Studio refreshes before expiry, one tab at a time |
 | `/api/studio/revoke` | Ends the sign-in on synlexa.com when you sign out of Studio |
 | `/api/studio/assistant` | Optional metered Synlexa Cloud AI proxy for users without personal BYOK keys |

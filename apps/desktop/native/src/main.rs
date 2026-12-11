@@ -8,8 +8,10 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use synlexa_bio_core::chemistry::analyze_molecule_smiles;
 use synlexa_bio_core::genomics::analyze_gene_crispr;
@@ -21,6 +23,19 @@ use synlexa_bio_core::structure::{parse_structure, SourceTypeHint};
 use synlexa_bio_core::{CoreError, RUO_NOTICE};
 
 const DEEP_LINK_PREFIX: &str = "synlexa-studio://auth/callback";
+
+/// Where synlexa.com returns in the user's default browser when sign-in was
+/// started from the native macOS window (WKWebView storage is not shared with
+/// the browser, so the browser tab only hands the result to this host).
+const NATIVE_AUTH_CALLBACK_ROUTE: &str = "/auth/native-callback";
+/// One-shot endpoint the Studio window polls to collect that result.
+const NATIVE_AUTH_RELAY_ROUTE: &str = "/__studio/auth-relay";
+/// Matches the Studio web app's pending-handshake lifetime.
+const NATIVE_AUTH_RELAY_TTL: Duration = Duration::from_secs(30 * 60);
+const NATIVE_AUTH_MAX_QUERY_LEN: usize = 8192;
+
+static NATIVE_AUTH_RELAY: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+static NATIVE_WINDOW_ACTIVE: AtomicBool = AtomicBool::new(false);
 const ALLOWED_PROVIDERS: &[&str] = &["anthropic", "gemini", "openai"];
 
 fn mime_type(path: &Path) -> &'static str {
@@ -94,6 +109,85 @@ fn translate_http_auth_callback_redirect(request_target: &str) -> Option<String>
     match query_opt {
         Some(q) if !q.is_empty() => Some(format!("/?studio_auth=callback&{}", q)),
         _ => Some("/?studio_auth=callback".to_string()),
+    }
+}
+
+/// Accepts `/auth/native-callback?code=..&state=..` (or `?error=..`) and returns
+/// the query string. The authorization code is useless without the PKCE
+/// verifier, which never leaves the Studio window.
+fn parse_native_auth_callback(request_target: &str) -> Option<String> {
+    if has_unsafe_chars(request_target) {
+        return None;
+    }
+    let without_fragment = request_target.split('#').next().unwrap_or(request_target);
+    let (route_path, query) = without_fragment.split_once('?')?;
+    if route_path != NATIVE_AUTH_CALLBACK_ROUTE {
+        return None;
+    }
+    let query = query.trim_start_matches('&');
+    if query.is_empty() || query.len() > NATIVE_AUTH_MAX_QUERY_LEN {
+        return None;
+    }
+    let safe = query
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'<' | b'>' | b'`'));
+    if !safe {
+        return None;
+    }
+    let has_result = query
+        .split('&')
+        .any(|kv| kv.starts_with("code=") || kv.starts_with("error="));
+    has_result.then(|| query.to_string())
+}
+
+fn store_native_auth_callback(query: String) {
+    if let Ok(mut slot) = NATIVE_AUTH_RELAY.lock() {
+        *slot = Some((query, Instant::now()));
+    }
+}
+
+fn take_native_auth_callback() -> Option<String> {
+    let mut slot = NATIVE_AUTH_RELAY.lock().ok()?;
+    slot.take()
+        .filter(|(_, at)| at.elapsed() <= NATIVE_AUTH_RELAY_TTL)
+        .map(|(q, _)| q)
+}
+
+fn native_auth_result_page(ok: bool) -> String {
+    let (title, body) = if ok {
+        (
+            "Signed in to Synlexa Studio",
+            "You can close this tab and return to Synlexa Studio. The app finishes connecting automatically.",
+        )
+    } else {
+        (
+            "Sign-in could not be completed",
+            "This sign-in link is invalid. Return to Synlexa Studio and start sign-in again.",
+        )
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><title>{title}</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0d1117;color:#e2e8f0;font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;text-align:center;padding:24px}}h1{{font-size:18px;font-weight:600;margin:0 0 6px}}p{{color:#94a3b8;margin:0}}</style></head><body><main><h1>{title}</h1><p>{body}</p></main></body></html>"
+    )
+}
+
+fn send_html(stream: &mut TcpStream, status: &str, html: &str) {
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
+        status,
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+/// Brings the native Studio window forward after the browser hands back sign-in.
+fn activate_native_window() {
+    if !NATIVE_WINDOW_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        synlexa_activate_macos_native_window();
     }
 }
 
@@ -685,6 +779,32 @@ fn handle_client(mut stream: TcpStream, root: &Path) {
         return;
     }
 
+    if path.split(['?', '#']).next() == Some(NATIVE_AUTH_CALLBACK_ROUTE) {
+        match parse_native_auth_callback(&path) {
+            Some(query) => {
+                store_native_auth_callback(query);
+                activate_native_window();
+                send_html(&mut stream, "200 OK", &native_auth_result_page(true));
+            }
+            None => send_html(&mut stream, "400 Bad Request", &native_auth_result_page(false)),
+        }
+        return;
+    }
+
+    if path == NATIVE_AUTH_RELAY_ROUTE {
+        match take_native_auth_callback() {
+            Some(query) => {
+                let resp = JsonValue::object(vec![("query", JsonValue::String(query))]).to_json_string();
+                send_json(&mut stream, "200 OK", &resp);
+            }
+            None => {
+                let resp = "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+        return;
+    }
+
     if let Some(location) = translate_http_auth_callback_redirect(&path) {
         let resp = format!(
             "HTTP/1.1 302 Found\r\nLocation: {}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -731,6 +851,7 @@ extern "C" {
         url_cstr: *const std::os::raw::c_char,
         icon_path_cstr: *const std::os::raw::c_char,
     );
+    fn synlexa_activate_macos_native_window();
 }
 
 fn open_browser(url: &str) {
@@ -894,6 +1015,7 @@ fn main() {
         });
         let url_c = std::ffi::CString::new(launch_url).expect("valid url");
         let icon_c = std::ffi::CString::new(resolve_macos_icon_path()).expect("valid icon path");
+        NATIVE_WINDOW_ACTIVE.store(true, Ordering::SeqCst);
         unsafe {
             synlexa_run_macos_native_window(url_c.as_ptr(), icon_c.as_ptr());
         }
@@ -988,6 +1110,64 @@ mod tests {
             translate_http_auth_callback_redirect("/auth/callback?code=a\r\nLocation: evil"),
             None
         );
+    }
+
+    #[test]
+    fn parses_native_auth_callback_query() {
+        assert_eq!(
+            parse_native_auth_callback("/auth/native-callback?code=c1&state=s2"),
+            Some("code=c1&state=s2".to_string())
+        );
+        assert_eq!(
+            parse_native_auth_callback("/auth/native-callback?error=access_denied&state=s2#x"),
+            Some("error=access_denied&state=s2".to_string())
+        );
+        assert_eq!(parse_native_auth_callback("/auth/native-callback"), None);
+        assert_eq!(parse_native_auth_callback("/auth/native-callback?state=s2"), None);
+        assert_eq!(parse_native_auth_callback("/auth/callback?code=c1"), None);
+        assert_eq!(
+            parse_native_auth_callback("/auth/native-callback?code=\"><script>"),
+            None
+        );
+        assert_eq!(
+            parse_native_auth_callback("/auth/native-callback?code=a\r\nX: y"),
+            None
+        );
+    }
+
+    #[test]
+    fn native_auth_callback_is_relayed_once_to_the_studio_window() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_client(stream, Path::new("."));
+                }
+            }
+        });
+        let request = |target: &str| {
+            let mut client = TcpStream::connect(addr).expect("connect to test host");
+            client
+                .write_all(format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", target).as_bytes())
+                .unwrap();
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            raw
+        };
+
+        let page = request("/auth/native-callback?code=relay_code&state=relay_state");
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(page.contains("Signed in to Synlexa Studio"));
+        assert!(!page.contains("relay_code"));
+
+        let first = request("/__studio/auth-relay");
+        assert!(first.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(first.contains("code=relay_code&state=relay_state"));
+
+        let second = request("/__studio/auth-relay");
+        assert!(second.starts_with("HTTP/1.1 204 No Content\r\n"));
+        handle.join().unwrap();
     }
 
     #[test]

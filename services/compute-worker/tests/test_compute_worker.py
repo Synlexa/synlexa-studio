@@ -64,24 +64,25 @@ def test_http_server_auth_job_lifecycle_and_artifacts(tmp_path: Path, monkeypatc
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         base = f"http://127.0.0.1:{port}"
         # Health is unauthenticated
-        with urllib.request.urlopen(f"{base}/v1/health") as resp:
+        with opener.open(f"{base}/v1/health") as resp:
             health = json.loads(resp.read().decode("utf-8"))
         assert health["ok"] is True
         assert health["ruoNotice"] == RUO_NOTICE
 
         # Capabilities requires auth
         with pytest.raises(urllib.error.HTTPError) as err_info:
-            urllib.request.urlopen(f"{base}/v1/capabilities")
+            opener.open(f"{base}/v1/capabilities")
         assert err_info.value.code == 401
 
         req_caps = urllib.request.Request(
             f"{base}/v1/capabilities",
             headers={"X-Synlexa-Compute-Token": token},
         )
-        with urllib.request.urlopen(req_caps) as resp:
+        with opener.open(req_caps) as resp:
             caps = json.loads(resp.read().decode("utf-8"))
         assert caps["ok"] is True
         assert "vina_docking" in caps["data"]["supportedAdapters"]
@@ -94,7 +95,7 @@ def test_http_server_auth_job_lifecycle_and_artifacts(tmp_path: Path, monkeypatc
             method="POST",
             headers={"X-Synlexa-Compute-Token": token, "Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req_sub) as resp:
+        with opener.open(req_sub) as resp:
             assert resp.status == 202
             sub_res = json.loads(resp.read().decode("utf-8"))
         job_id = sub_res["job"]["job_id"]
@@ -106,7 +107,7 @@ def test_http_server_auth_job_lifecycle_and_artifacts(tmp_path: Path, monkeypatc
                 f"{base}/v1/jobs/{job_id}",
                 headers={"Authorization": f"Bearer {token}"},
             )
-            with urllib.request.urlopen(req_get) as resp:
+            with opener.open(req_get) as resp:
                 job_data = json.loads(resp.read().decode("utf-8"))["job"]
             if job_data["status"] == "completed":
                 break
@@ -123,7 +124,7 @@ def test_http_server_auth_job_lifecycle_and_artifacts(tmp_path: Path, monkeypatc
             f"{base}/v1/jobs/{job_id}/artifacts/{art['name']}",
             headers={"X-Synlexa-Compute-Token": token},
         )
-        with urllib.request.urlopen(req_art) as resp:
+        with opener.open(req_art) as resp:
             art_bytes = resp.read()
         assert sha256_bytes(art_bytes) == art["sha256"]
     finally:

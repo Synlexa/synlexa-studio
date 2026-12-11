@@ -10,6 +10,8 @@
 @property(nonatomic, copy) NSURL *initialURL;
 @end
 
+static SynlexaNativeAppDelegate *gSynlexaDelegate = nil;
+
 @implementation SynlexaNativeAppDelegate
 
 - (instancetype)initWithURL:(NSURL *)url {
@@ -113,15 +115,14 @@
                     windowFeatures:(WKWindowFeatures *)windowFeatures {
   (void)webView;
   NSURL *targetUrl = navigationAction.request.URL;
-  NSString *urlStr = targetUrl.absoluteString ?: @"";
 
-  // External link clicks (literature DOIs/PMIDs, external docs) open in default browser;
-  // OAuth popups (about:blank -> synlexa.com/auth/studio-connect) stay inside a small app popup window.
+  // Every external http(s) page opens in the user's default browser as a normal tab:
+  // literature links, docs, and synlexa.com sign-in / sign-up (a new user may need to
+  // create an account and confirm their email there). Sign-in returns to this app
+  // through the local host's /auth/native-callback relay.
   BOOL isLoopback = [targetUrl.host isEqualToString:@"127.0.0.1"] ||
                     [targetUrl.host isEqualToString:@"localhost"];
-  BOOL isAuthConnect = [urlStr containsString:@"studio-connect"] || [urlStr containsString:@"about:blank"];
-  if (navigationAction.navigationType == WKNavigationTypeLinkActivated &&
-      targetUrl != nil && !isLoopback && !isAuthConnect &&
+  if (targetUrl != nil && !isLoopback &&
       ([targetUrl.scheme isEqualToString:@"https"] || [targetUrl.scheme isEqualToString:@"http"])) {
     [[NSWorkspace sharedWorkspace] openURL:targetUrl];
     return nil;
@@ -277,6 +278,8 @@ void synlexa_run_macos_native_window(const char *url_cstr, const char *icon_path
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+    // Lets the web app know it runs in this shell (sign-in uses the system browser).
+    config.applicationNameForUserAgent = @"SynlexaStudioNative/1";
     config.preferences.javaScriptCanOpenWindowsAutomatically = YES;
 
     WKWebView *webView = [[WKWebView alloc] initWithFrame:window.contentView.bounds
@@ -290,6 +293,7 @@ void synlexa_run_macos_native_window(const char *url_cstr, const char *icon_path
 
     delegate.mainWindow = window;
     delegate.mainWebView = webView;
+    gSynlexaDelegate = delegate;
 
     [webView loadRequest:[NSURLRequest requestWithURL:url]];
 
@@ -299,4 +303,16 @@ void synlexa_run_macos_native_window(const char *url_cstr, const char *icon_path
     [app activateIgnoringOtherApps:YES];
     [app run];
   }
+}
+
+void synlexa_activate_macos_native_window(void) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    SynlexaNativeAppDelegate *delegate = gSynlexaDelegate;
+    if (!delegate || !delegate.mainWindow) return;
+    [NSApp activateIgnoringOtherApps:YES];
+    if (delegate.mainWindow.isMiniaturized) {
+      [delegate.mainWindow deminiaturize:nil];
+    }
+    [delegate.mainWindow makeKeyAndOrderFront:nil];
+  });
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { runAssistantTurn, type AiConfig } from '../lib/aiProviders';
+import { AI_PROVIDERS, loadAiConfig, runAssistantTurn, SYNLEXA_CLOUD_MODELS, type AiConfig } from '../lib/aiProviders';
 import type { GeminiWorkspaceContext } from '../lib/geminiAgent';
 import {
   beginStudioAuth,
@@ -30,7 +30,7 @@ const TOKEN = '0b6f1f0e-8d2a-4c55-9b1e-1f2a3b4c5d6e';
 
 const config: AiConfig = {
   provider: 'synlexa',
-  synlexa: { apiKey: TOKEN, model: 'gemini-4-argon' },
+  synlexa: { apiKey: TOKEN, model: 'gemini-3.1-flash-lite' },
   anthropic: { apiKey: '', model: 'claude-opus-5-5' },
   gemini: { apiKey: '', model: 'gemini-3.1-flash-lite' },
 };
@@ -63,7 +63,7 @@ describe('Synlexa Cloud assistant (mocked network)', () => {
     expect(headers.Authorization).toBe(`Bearer ${TOKEN}`);
     expect(headers['x-goog-api-key']).toBeUndefined();
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-    expect(body.model).toBe('gemini-4-argon');
+    expect(body.model).toBe('gemini-3.1-flash-lite');
     expect(Array.isArray(body.contents)).toBe(true);
     expect(reply.mode).toBe('synlexa-cloud');
     expect(reply.usage).toEqual({ inputTokens: 120, outputTokens: 30 });
@@ -107,5 +107,14 @@ describe('Studio access token storage', () => {
 
     clearStudioSession(sessionStore);
     expect(loadStudioAccessToken(sessionStore)).toBeNull();
+  });
+
+  it('excludes unassigned preview models from Synlexa Cloud picker and falls back safely', () => {
+    const cloudIds = AI_PROVIDERS.synlexa.models.map((m) => m.id);
+    expect(cloudIds).toEqual(SYNLEXA_CLOUD_MODELS.map((m) => m.id));
+    expect(cloudIds).not.toContain('gemini-4-hydrogen');
+    expect(cloudIds).not.toContain('gemini-4-argon');
+    expect(cloudIds).not.toContain('gemini-4-carbon');
+    expect(loadAiConfig().synlexa.model).toBe('gemini-3.1-flash-lite');
   });
 });

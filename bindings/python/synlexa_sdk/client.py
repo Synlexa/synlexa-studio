@@ -186,6 +186,11 @@ class ComputeNodeClient:
             headers["Content-Type"] = "application/json"
             data = json.dumps(json_body).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host in {"127.0.0.1", "localhost", "::1"}:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=self.timeout) as resp:
+                return resp.read()
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return resp.read()
 

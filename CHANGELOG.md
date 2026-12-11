@@ -4,6 +4,18 @@ All notable changes to Synlexa Studio are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-12-11
+
+### Added
+- **Synlexa Cloud CLI & Token Refresh (`studio-cli`, `studioTokens.ts`, `studioEntitlements.ts`)**: Added `studio-cli login` (OAuth 2.0 + PKCE loopback & RFC 8628 `--device`), `whoami`, `usage`, `upgrade`, and `logout` commands with OS keychain storage, plus automatic cross-tab Web Lock token refresh and plan/usage/model-allowance display in Studio Settings.
+- **Native macOS WKWebView Auth Relay (`apps/desktop/native`, `studioAuth.ts`)**: Sign-in/sign-up now opens in the user's default browser (or a regular new browser tab on web) and relays back via `/auth/native-callback` + `/__studio/auth-relay`, supporting full account creation and email verification.
+- **AlphaFold Kinome EMBL-EBI Connector (`databaseConnector.ts`, `DatabaseExplorerModal.tsx`)**: Query EMBL-EBI's AlphaFold Kinome REST endpoints (`api/kinase-annotations`, `api/kinase-summary`, `api/kinase-substrates`) for `pSer`/`pThr` ETD@10 predictions with strict `CC BY-NC 4.0` provenance and direct 3D AlphaFold model import.
+
+### Fixed & Changed
+- **Plan-Gated Synlexa Cloud Model Picker (`aiProviders.ts`, `SettingsView.tsx`)**: Restricted `AI_PROVIDERS.synlexa.models` to active tiered cloud models and dynamically surfaces plan allowances (`Upgrade plan to use`) in Settings, plus fixed the OpenAI BYOK label in Account data privacy summary.
+- **Parameterized DAG-Wired Nextflow & Snakemake Exports (`workflowEngine.ts`)**: Replaced placeholder `echo` commands with real `studio-cli`, `vina`, `openmm_md`, `boltz`, `run_inference.py`, and `pyscf_qm` pipeline steps wired along actual DAG edges.
+- **Python SDK Loopback Proxy Bypass (`bindings/python/synlexa_sdk/client.py`)**: `ComputeNodeClient` now bypasses `HTTP_PROXY` for `127.0.0.1`, `localhost`, and `::1` compute endpoints.
+
 ## [0.4.5] - 2026-11-16
 
 ### Fixed

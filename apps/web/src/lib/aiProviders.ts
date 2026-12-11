@@ -45,6 +45,10 @@ export type AiProviderId = 'synlexa' | 'anthropic' | 'gemini' | 'openai';
 /** Display order in pickers. */
 export const AI_PROVIDER_ORDER: AiProviderId[] = ['synlexa', 'anthropic', 'gemini', 'openai'];
 
+export const SYNLEXA_CLOUD_MODELS = GEMINI_MODELS.filter(
+  (m) => m.id === 'gemini-3.1-flash-lite' || m.id === 'gemini-3-flash-preview' || m.id === 'gemini-3.1-pro-preview',
+).map(({ id, label, note }) => ({ id, label, note }));
+
 export const AI_PROVIDERS: Record<
   AiProviderId,
   {
@@ -58,7 +62,7 @@ export const AI_PROVIDERS: Record<
     label: 'Synlexa Cloud',
     keyHint: '',
     keyUrl: 'https://synlexa.com',
-    models: GEMINI_MODELS.map(({ id, label, note }) => ({ id, label, note })),
+    models: SYNLEXA_CLOUD_MODELS,
   },
   anthropic: {
     label: 'Anthropic Claude',

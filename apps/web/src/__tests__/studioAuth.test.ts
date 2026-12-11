@@ -26,6 +26,9 @@ import {
   loadStudioSession,
   parseStudioAuthCallback,
   subscribeDesktopDeepLink,
+  buildNativeCallbackUri,
+  NATIVE_AUTH_RELAY_PATH,
+  pollNativeAuthRelay,
 } from '../lib/studioAuth';
 
 describe('Synlexa Studio Auth (OAuth 2.0 + PKCE S256)', () => {
@@ -359,5 +362,55 @@ describe('Synlexa Studio Auth (OAuth 2.0 + PKCE S256)', () => {
     // Keep StudioAuthError class coverage clean
     const err = new StudioAuthError('INVALID_CALLBACK', 'bad');
     expect(err instanceof Error).toBe(true);
+  });
+
+  it('uses the native host return URI end to end (system browser -> local relay -> app)', async () => {
+    const storage = createMemoryStorage();
+    const sessionStore = createMemoryStorage();
+    const origin = 'http://127.0.0.1:4179';
+    const t0 = new Date('2026-11-18T10:00:00.000Z');
+    const { url, pending } = await beginStudioAuth('signup', {
+      webOrigin: origin,
+      storage,
+      platform: 'web',
+      webRedirectUri: buildNativeCallbackUri(origin),
+      now: () => t0,
+    });
+    expect(new URL(url).searchParams.get('web_redirect_uri')).toBe('http://127.0.0.1:4179/auth/native-callback');
+    expect(pending.webRedirectUri).toBe('http://127.0.0.1:4179/auth/native-callback');
+
+    const seen: string[] = [];
+    const fakeFetch = (async (input: string) => {
+      seen.push(input);
+      return new Response(JSON.stringify({ query: `code=c-1&state=${pending.state}` }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const cb = await pollNativeAuthRelay(origin, fakeFetch);
+    expect(seen).toEqual([`${origin}${NATIVE_AUTH_RELAY_PATH}`]);
+    expect(cb).toBe(`${origin}/?studio_auth=callback&code=c-1&state=${pending.state}`);
+
+    let exchangedRedirect = '';
+    const session = await completeStudioAuth(cb!, {
+      storage,
+      sessionStore,
+      now: () => new Date(t0.getTime() + 20 * 60 * 1000), // 20 min: e.g. email confirmation
+      exchange: async (req) => {
+        exchangedRedirect = req.redirectUri;
+        return { accessToken: 'tok_abcdefghijklmnop', email: 'new@synlexa.com' };
+      },
+    });
+    expect(exchangedRedirect).toBe('http://127.0.0.1:4179/auth/native-callback');
+    expect(session.serverVerified).toBe(true);
+    expect(session.email).toBe('new@synlexa.com');
+  });
+
+  it('returns null from the native relay when no callback is waiting', async () => {
+    const empty = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+    expect(await pollNativeAuthRelay('http://127.0.0.1:4179', empty)).toBeNull();
+  });
+
+  it('rejects non-http web return URIs', async () => {
+    await expect(
+      beginStudioAuth('signin', { storage: createMemoryStorage(), webRedirectUri: 'javascript:alert(1)' }),
+    ).rejects.toBeInstanceOf(StudioAuthError);
   });
 });

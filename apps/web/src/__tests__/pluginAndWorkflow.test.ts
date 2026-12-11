@@ -87,15 +87,35 @@ describe('Plugin Registry, MCP Wiring, Workflow DAG & Docking Box (RUO)', () => 
     removeCustomPlugin('org.test.xtb-plugin');
   });
 
-  it('sorts DAG templates, rejects cycles, and exports Nextflow/Snakemake scripts', () => {
+  it('sorts DAG templates, rejects cycles, and exports parameterized DAG-wired Nextflow/Snakemake scripts', () => {
     for (const tpl of WORKFLOW_TEMPLATES) {
       const sorted = topologicalSortWorkflow(tpl);
       expect(sorted.length).toBe(tpl.nodes.length);
       const nf = exportWorkflowToNextflow(tpl);
       const smk = exportWorkflowToSnakemake(tpl);
       expect(nf).toContain('nextflow.enable.dsl=2');
+      expect(nf).toContain('Research-Use-Only (RUO)');
+      expect(nf).toContain('sha256sum');
       expect(smk).toContain('rule all:');
+      expect(smk).toContain('Research-Use-Only (RUO)');
+      expect(smk).toContain('sha256sum');
     }
+
+    const hitToLead = WORKFLOW_TEMPLATES[0];
+    const htlNf = exportWorkflowToNextflow(hitToLead);
+    const htlSmk = exportWorkflowToSnakemake(hitToLead);
+    expect(htlNf).toContain('studio-cli');
+    expect(htlSmk).toContain('studio-cli');
+    // Fan-in edge wiring: vina_docking (n4) consumes both rdkit_prep (n2) and kabsch_compare (n3)
+    expect(htlNf).toContain('VINA_DOCKING_4(ch_n2, ch_n3)');
+    expect(htlNf).toContain('vina --receptor');
+    expect(htlNf).toContain('--exhaustiveness 8 --num_modes 9');
+    expect(htlSmk).toContain('"n2_output.json",\n        "n3_output.json"');
+    expect(htlSmk).toContain('--steps 1000 --temperature-k 300');
+
+    const binderNf = exportWorkflowToNextflow(WORKFLOW_TEMPLATES[1]);
+    expect(binderNf).toContain('run_inference.py');
+    expect(binderNf).toContain('boltz predict');
 
     const cyclic: WorkflowGraph = {
       schemaVersion: '1.0.0',
